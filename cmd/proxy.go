@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/tutils/tnet/counter/period"
 	"github.com/tutils/tnet/crypt/xor"
+	"github.com/tutils/tnet/endpoint/common"
 	"github.com/tutils/tnet/endpoint/proxy"
 	"github.com/tutils/tnet/tun"
 )
@@ -48,7 +49,6 @@ var proxyCmd = &cobra.Command{
 
 		p = proxy.New(
 			epOpt,
-			proxy.WithTunHandlerNewer(proxy.NewProxyTunHandler),
 			proxy.WithListenAddress(listenAddress),
 			proxy.WithConnectAddress(connectAddress),
 			proxy.WithConnectPTY(executeArgs),
@@ -57,6 +57,8 @@ var proxyCmd = &cobra.Command{
 			proxy.WithDownloadCounter(period.NewPeriodCounter(time.Second)),
 			proxy.WithUploadCounter(period.NewPeriodCounter(time.Second)),
 			proxy.WithDumpDir(dumpDir),
+			proxy.WithBufferSize(tunBufferSize),
+			proxy.WithRetryPolicy(common.NewRetryPolicy(tunReconnectRetries, tunReconnectInterval)),
 		)
 
 		// backoff
@@ -64,19 +66,22 @@ var proxyCmd = &cobra.Command{
 		for {
 			// Create a new context for each Serve call
 			ctx := context.Background()
-			if err := p.Serve(ctx); err != nil {
-				if tempDelay == 0 {
-					tempDelay = 5 * time.Millisecond
-				} else {
-					tempDelay *= 2
-				}
-				if max := 1 * time.Second; tempDelay > max {
-					tempDelay = max
-				}
-				log.Println(err)
-				time.Sleep(tempDelay)
+			err := p.Serve(ctx)
+			if err == nil {
+				// 正常结束（例如监听端被关闭）时避免空转
+				time.Sleep(time.Second)
 				continue
 			}
+			if tempDelay == 0 {
+				tempDelay = 5 * time.Millisecond
+			} else {
+				tempDelay *= 2
+			}
+			if max := 1 * time.Second; tempDelay > max {
+				tempDelay = max
+			}
+			log.Println(err)
+			time.Sleep(tempDelay)
 		}
 	},
 }
@@ -110,6 +115,9 @@ func init() {
 	flags.StringVarP(&tunServerListenAddress, "tunnel-listen", "", "", "tunnel server listening address (for reverse mode)")
 	flags.Int64VarP(&xorCryptSeed, "crypt-key", "k", defaultXorCryptSeed, "crypt key")
 	flags.StringVarP(&dumpDir, "dump-dir", "d", "", "dump traffic to files in this directory")
+	flags.IntVarP(&tunReconnectRetries, "tun-reconnect-retries", "", common.DefaultReconnectRetries, "close both sides after this many consecutive tunnel reconnect failures, <=0 for unlimited")
+	flags.DurationVarP(&tunReconnectInterval, "tun-reconnect-interval", "", common.DefaultReconnectInterval, "initial interval between tunnel reconnect attempts")
+	flags.IntVarP(&tunBufferSize, "tun-buffer-size", "", common.DefaultBufferSize, "max buffer size per stream direction while the tunnel is disconnected")
 
 	proxyCmd.MarkFlagsMutuallyExclusive("tunnel-connect", "tunnel-listen")
 	proxyCmd.MarkFlagsOneRequired("tunnel-connect", "tunnel-listen")

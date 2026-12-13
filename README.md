@@ -17,6 +17,7 @@ A plugin-based network development toolkit.
 - **tcp** - TCP development toolkit. TCP server and client.
 - **tun** - Data tunnel. Any logic that can perform data communication will be abstracted here as Reader and Writer, with websocket as the default pipeline communication protocol.
 - **endpoint** - Endpoint. End-to-end communication through tunnels. The default tunnel handler can proxy remote TCP services to local.
+- **tunnel reconnect** - A broken tunnel is resumed transparently: local connections stay alive and data buffered while the tunnel is down is replayed without loss or duplication.
 - **crypt** - Encryption. Implement encryption by decorating Reader or Writer.
 - **cmd** - Command parsing. Currently provides four subcommands: proxy, agent, server, and httpsrv.
 - **tnet** - Command line interface.
@@ -191,7 +192,37 @@ tnet agent --tunnel-connect=ws://proxy-server:8080/stream --crypt-key=816559
 tnet agent --tunnel-listen=ws://0.0.0.0:8080/stream --enabled-execute --crypt-key=816559
 ```
 
-#### 3. Server Command
+#### 3. Tunnel Reconnect
+
+The tunnel between `proxy` and `agent` is the only long-lived remote link. When it drops:
+
+- both local sides stay alive: the listening side keeps its listener and accepted connections, the
+  dialing side keeps its connections to the target service;
+- data produced while the tunnel is down is buffered per stream and per direction, then replayed after
+  reconnecting. Frames already delivered are dropped by sequence number, so no byte is lost or duplicated;
+- flow control is per stream: the receiver reports how much it has actually written to the local
+  connection (`CmdCredit`), so a slow or stuck client only throttles its own stream instead of blocking
+  the tunnel; a stream that stays blocked for 10s is treated as a dead link and reconnected;
+- a tunnel that stops acknowledging data (a half-open link cannot report its own death) is dropped after
+  10s without progress and resumed the same way;
+- when the dialing side reconnects while the listening side still holds the old connection, the listener
+  takes over the newest connection immediately and closes the stale one (it is never queued until its
+  handshake times out and is never counted as a failed retry);
+- each peer has its own session: one `agent` can be connected by many `proxy` instances at the same time
+  (each with its own `--connect` target), and they never take over each other's tunnel;
+- the retry budget is per peer: after `--tun-reconnect-retries` consecutive failed reconnects that peer's
+  connections are dropped on both sides, while the listening side keeps running and accepts new peers.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--tun-reconnect-retries` | `10` | consecutive reconnect failures tolerated before both sides are closed, `<=0` retries forever |
+| `--tun-reconnect-interval` | `500ms` | first retry delay, doubled on every failure up to 5s |
+| `--tun-buffer-size` | `4MiB` | per-stream window: bytes sent but not yet consumed by the peer; beyond that the local connection is blocked (backpressure) |
+
+Proxy and agent must run the same version: tunnel frames carry sequence numbers, acknowledgements and
+per-stream credits, so a tunnel peer from an older release cannot be mixed with a new one.
+
+#### 4. Server Command
 
 Start tnet management server with web interface:
 
@@ -199,7 +230,7 @@ Start tnet management server with web interface:
 tnet server --listen=0.0.0.0:8080
 ```
 
-#### 4. HTTPSrv Command
+#### 5. HTTPSrv Command
 
 Start HTTP file server with file browsing, uploading, and downloading capabilities:
 
@@ -207,7 +238,7 @@ Start HTTP file server with file browsing, uploading, and downloading capabiliti
 tnet httpsrv --listen=0.0.0.0:8080
 ```
 
-#### 5. Completion Command
+#### 6. Completion Command
 
 Generate completion script for your shell:
 

@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -12,22 +13,18 @@ type wsClient struct {
 	opts ClientOptions
 }
 
-func (c *wsClient) DialAndServe(ctx context.Context, h Handler) error {
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, c.opts.addr, nil)
+// dialTimeout 限制单次拨号的耗时，避免重连流程被卡死
+const dialTimeout = 10 * time.Second
+
+func (c *wsClient) Dial(ctx context.Context) (Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	conn, _, err := websocket.DefaultDialer.DialContext(dialCtx, c.opts.addr, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer conn.Close()
-
-	wsr := newWsReader(conn)
-	wsw := newWsWriter(conn)
-
-	done := make(chan struct{})
-	go startPing(conn, done)
-	h.ServeTun(ctx, wsr, wsw)
-
-	close(done)
-	return nil
+	return newWsConn(conn), nil
 }
 
 func newWsClient(opts ...ClientOption) Client {

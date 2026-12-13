@@ -4,15 +4,14 @@ import (
 	"io"
 )
 
-func Copy(tunw io.Writer, r io.Reader, packFunc func(tunw io.Writer, data []byte) error) error {
+// Copy 从 r 读取数据并交给 fn 打包发送，直到 r 读取失败
+func Copy(r io.Reader, fn func(data []byte) error) error {
 	var err error
-	var buf []byte
-	size := 32 * 1024
-	buf = make([]byte, size)
+	buf := make([]byte, maxChunkSize)
 	for {
 		nr, er := r.Read(buf)
 		if nr > 0 {
-			if ew := packFunc(tunw, buf[:nr]); ew != nil {
+			if ew := fn(buf[:nr]); ew != nil {
 				err = ew
 				break
 			}

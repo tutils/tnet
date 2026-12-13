@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	homedir "github.com/mitchellh/go-homedir"
 	"github.com/spf13/cobra"
@@ -17,6 +18,9 @@ var (
 	xorCryptSeed            int64
 	tunServerListenAddress  string
 	tunClientConnectAddress string
+	tunReconnectRetries     int
+	tunReconnectInterval    time.Duration
+	tunBufferSize           int
 )
 
 // rootCmd represents the base command when called without any subcommands

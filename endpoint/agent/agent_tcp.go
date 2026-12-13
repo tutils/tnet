@@ -12,227 +12,182 @@ import (
 	"github.com/tutils/tnet/tcp"
 )
 
-type tcpConnDataKey struct{}
+type streamContextKey struct{}
 
-type tcpConnData struct {
-	tunID   int64
-	connID  int64
-	writeCh chan []byte
-	closeCh chan struct{}
+// agentHandler 处理一个对端会话的隧道帧与到远端服务的连接。
+// 每个 proxy 会话各有一个独立的 handler，因此 connectAddr、pty 等状态互不干扰。
+type agentHandler struct {
+	a    *Agent
+	ctx  context.Context
+	sess *common.Session
+
+	mu          sync.Mutex
+	connectAddr string
+	client      *tcp.Client
+
+	ptyMu sync.Mutex
+	pty   *ptySession
 }
 
-// tcpHandler
-type tcpHandler struct {
-	tunw    io.Writer // SyncWriter
-	connMap *sync.Map
+// newAgentHandler 为一个对端会话创建处理器
+func newAgentHandler(a *Agent, ctx context.Context, sess *common.Session) *agentHandler {
+	return &agentHandler{a: a, ctx: ctx, sess: sess}
 }
 
-func (e *tcpHandler) ServeTCP(ctx context.Context, conn tcp.Conn) {
-	connr := conn.Reader()
-	tunw := e.tunw
-	connMap := e.connMap
-
-	connData := ctx.Value(tcpConnDataKey{}).(*tcpConnData)
-	tunID := connData.tunID
-	connID := connData.connID
-	connMap.Store(connID, connData)
-	log.Printf("new agent connection, connID %d:%d", tunID, connID)
-	defer log.Printf("agent connection closed, connID %d:%d", tunID, connID)
-
-	tunwbuf := &bytes.Buffer{} // TODO: use pool
-	if err := common.PackHeader(tunwbuf, common.CmdConnectResult); err != nil {
-		log.Println("packHeader err", err)
-		return
-	}
-	if err := common.PackBodyConnectResult(tunwbuf, connID, nil); err != nil {
-		log.Println("packBodyConnectResult err", err)
-		return
-	}
-	if _, err := tunw.Write(tunwbuf.Bytes()); err != nil {
-		log.Println("write tun err", err)
-		return
-	}
-
-	done := make(chan struct{})
-	defer func() {
-		connMap.Delete(connID)
-	LOOP:
-		for {
-			// clean writeCh
-			select {
-			case <-connData.writeCh:
-			default:
-				break LOOP
-			}
-		}
-
-		close(done)
-		select {
-		case <-connData.closeCh:
-		default:
-			tunwbuf.Reset()
-			if err := common.PackHeader(tunwbuf, common.CmdClose); err != nil {
-				log.Println("packHeader err", err)
-				break
-			}
-			if err := common.PackBodyClose(tunwbuf, connID); err != nil {
-				log.Println("packBodyClose err", err)
-				break
-			}
-			if _, err := tunw.Write(tunwbuf.Bytes()); err != nil {
-				log.Println("write tun err", err)
-				break
-			}
-		}
-	}()
-
-	go func() {
-		connw := conn.Writer()
-		for {
-			select {
-			case data, ok := <-connData.writeCh:
-				if !ok {
-					return
-				}
-				if _, err := connw.Write(data); err != nil {
-					log.Println("write conn err", err)
-					return
-				}
-			case <-connData.closeCh:
-				conn.CancelContext()
-				conn.AbortPendingRead()
-				return
-			case <-done:
-				return
-			}
-		}
-	}()
-
-	buf := make([]byte, 40<<10)
-	for {
-		n, err := connr.Read(buf)
-		if err != nil {
-			// check if connection is closed
-			select {
-			case <-connData.closeCh:
-				log.Printf("read conn abort: proxy connection closed, connID %d:%d", tunID, connID)
-			default:
-				log.Printf("read conn err: %v, connID %d:%d", err, tunID, connID)
-			}
-			return
-		}
-
-		select {
-		case <-connData.closeCh:
-			return // remote peer close
-		default:
-		}
-
-		tunwbuf.Reset()
-		if err := common.PackHeader(tunwbuf, common.CmdSend); err != nil {
-			log.Println("packHeader err", err)
-			return
-		}
-		if err := common.PackBodySend(tunwbuf, connID, buf[:n]); err != nil {
-			log.Println("packBodySend err", err)
-			return
-		}
-		if _, err := tunw.Write(tunwbuf.Bytes()); err != nil {
-			log.Println("write tun err", err)
-			return
-		}
-	}
+// onPeerFresh 对端会话重新建立：本端随旧会话启动的 pty 进程已无人接管
+func (h *agentHandler) onPeerFresh() {
+	h.closePTY()
 }
 
-func (h *agentTunHandler) agentTCP(ctx context.Context, tunID int64, tunr io.Reader, tunw io.Writer) {
-	connectAddr, err := common.UnpackBodyConfig(tunr)
-	if err != nil {
-		log.Println("unpackBodyConfig err", err)
+// setConnectAddr 记录远端服务地址，重复配置忽略
+func (h *agentHandler) setConnectAddr(addr string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.connectAddr == addr && h.client != nil {
 		return
 	}
-	log.Printf("Read CmdConfig, connectAddr %s", connectAddr)
-
-	var connMap sync.Map
-
-	tcph := &tcpHandler{
-		tunw:    tunw,
-		connMap: &connMap,
-	}
-
-	c := tcp.NewClient(
-		tcp.WithConnectAddress(connectAddr),
-		tcp.WithClientHandler(tcp.NewRawTCPConnHandler(tcph)),
+	h.connectAddr = addr
+	h.client = tcp.NewClient(
+		tcp.WithConnectAddress(addr),
+		tcp.WithClientHandler(tcp.NewRawTCPConnHandler(h)),
 		tcp.WithClientKeepAlivePeriod(time.Second*15),
 		tcp.WithClientKeepAliveCount(3),
 	)
-	defer c.Shutdown(context.Background())
+}
 
-	for {
-		cmd, err := common.UnpackHeader(tunr)
+func (h *agentHandler) getClient() *tcp.Client {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.client
+}
+
+func (h *agentHandler) connectAddress() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.connectAddr
+}
+
+// ServeTCP 与远端服务的连接建立成功后处理双向数据
+func (h *agentHandler) ServeTCP(ctx context.Context, conn tcp.Conn) {
+	st, ok := ctx.Value(streamContextKey{}).(*common.Stream)
+	if !ok {
+		log.Printf("stream not found in context")
+		return
+	}
+	tunID := h.sess.ID()
+	log.Printf("new agent connection, connID %d:%d", tunID, st.ID())
+	defer log.Printf("agent connection closed, connID %d:%d", tunID, st.ID())
+
+	if err := h.sess.Send(common.CmdConnectResult, nil, func(w io.Writer) error {
+		return common.PackBodyConnectResult(w, st.ID(), nil)
+	}); err != nil {
+		log.Printf("send CmdConnectResult err: %v, connID %d:%d", err, tunID, st.ID())
+		return
+	}
+
+	common.Pipe(ctx, conn, st, nil)
+}
+
+// dial 连接远端服务并把结果回送 proxy
+func (h *agentHandler) dial(ctx context.Context, connID int64, st *common.Stream) {
+	defer st.Close()
+
+	client := h.getClient()
+	if client == nil {
+		h.sendConnectResult(ctx, st, connID, errNoConnectAddr)
+		return
+	}
+
+	connCtx := context.WithValue(ctx, streamContextKey{}, st)
+	if err := client.DialAndServe(connCtx); err != nil {
+		log.Printf("connect %s failed, connID %d:%d: %v", h.connectAddress(), h.sess.ID(), connID, err)
+		h.sendConnectResult(ctx, st, connID, err)
+	}
+}
+
+func (h *agentHandler) sendConnectResult(ctx context.Context, st *common.Stream, connID int64, connectErr error) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := h.sess.Send(common.CmdConnectResult, st, func(w io.Writer) error {
+		return common.PackBodyConnectResult(w, connID, connectErr)
+	}); err != nil {
+		log.Printf("send CmdConnectResult err: %v, connID %d:%d", err, h.sess.ID(), connID)
+	}
+}
+
+// HandleFrame 处理来自 proxy 的帧，在隧道读协程中按序调用
+func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []byte) {
+	tunID := h.sess.ID()
+	r := bytes.NewReader(body)
+
+	switch cmd {
+	case common.CmdConfig:
+		connectAddr, err := common.UnpackBodyConfig(r)
 		if err != nil {
-			log.Println("unpackHeader err", err)
+			log.Printf("unpackBodyConfig err: %v", err)
 			return
 		}
-		switch cmd {
-		case common.CmdConnect:
-			connID, err := common.UnpackBodyConnect(tunr)
-			if err != nil {
-				log.Println("unpackBodyConnect err", err)
-				return
-			}
-			log.Printf("Read CmdConnect, connID %d:%d", tunID, connID)
-			ctx := context.Background()
-			data := &tcpConnData{
-				tunID:   tunID,
-				connID:  connID,
-				writeCh: make(chan []byte, 1<<8),
-				closeCh: make(chan struct{}),
-			}
-			ctx = context.WithValue(ctx, tcpConnDataKey{}, data)
-			go func() {
-				buf := &bytes.Buffer{} // TODO: use pool
-				if err := c.DialAndServe(ctx); err != nil {
-					buf.Reset()
-					if err := common.PackHeader(buf, common.CmdConnectResult); err != nil {
-						log.Println("packHeader err", err)
-						return
-					}
-					if err := common.PackBodyConnectResult(buf, connID, err); err != nil {
-						log.Println("packBodyConnectResult err", err)
-						return
-					}
-					if _, err := tunw.Write(buf.Bytes()); err != nil {
-						log.Println("write tun err", err)
-						return
-					}
-				}
-			}()
-		case common.CmdSend:
-			connID, data, err := common.UnpackBodySend(tunr)
-			if err != nil {
-				log.Println("unpackBodySend err", err)
-				return
-			}
-			log.Printf("Read CmdSend, connID %d:%d, %d bytes", tunID, connID, len(data))
-			v, ok := connMap.Load(connID)
-			if !ok {
-				log.Printf("connID %d:%d not found", tunID, connID)
-				break // ignore
-			}
-			v.(*tcpConnData).writeCh <- data
-		case common.CmdClose:
-			connID, err := common.UnpackBodyClose(tunr)
-			if err != nil {
-				log.Println("unpackBodyClose err", err)
-				return
-			}
-			log.Printf("Read CmdClose, connID %d:%d,", tunID, connID)
-			v, ok := connMap.Load(connID)
-			if !ok {
-				log.Printf("connID %d:%d not found", tunID, connID)
-				break // ignore
-			}
-			close(v.(*tcpConnData).closeCh)
+		log.Printf("Read CmdConfig, connectAddr %s", connectAddr)
+		h.setConnectAddr(connectAddr)
+
+	case common.CmdConnect:
+		connID, err := common.UnpackBodyConnect(r)
+		if err != nil {
+			log.Printf("unpackBodyConnect err: %v", err)
+			return
 		}
+		log.Printf("Read CmdConnect, connID %d:%d", tunID, connID)
+		st := h.sess.OpenStream(connID)
+		go h.dial(ctx, connID, st)
+
+	case common.CmdSend:
+		connID, data, err := common.UnpackBodySend(r)
+		if err != nil {
+			log.Printf("unpackBodySend err: %v", err)
+			return
+		}
+		log.Printf("Read CmdSend, connID %d:%d, %d bytes", tunID, connID, len(data))
+		st, ok := h.sess.Stream(connID)
+		if !ok {
+			log.Printf("connID %d:%d not found", tunID, connID)
+			return
+		}
+		if err := st.Push(data); err != nil {
+			log.Printf("push data err: %v, connID %d:%d", err, tunID, connID)
+		}
+
+	case common.CmdClose:
+		connID, err := common.UnpackBodyClose(r)
+		if err != nil {
+			log.Printf("unpackBodyClose err: %v", err)
+			return
+		}
+		log.Printf("Read CmdClose, connID %d:%d", tunID, connID)
+		if st, ok := h.sess.Stream(connID); ok {
+			st.MarkRemoteDone()
+		}
+
+	case common.CmdConnectPTY:
+		h.handleConnectPTY(ctx, r)
+	case common.CmdResizePTY:
+		width, height, err := common.UnpackBodyResizePTY(r)
+		if err != nil {
+			log.Printf("unpackBodyResizePTY err: %v", err)
+			return
+		}
+		log.Printf("Read CmdResizePTY, tunID %d, size %dx%d", tunID, width, height)
+		h.resizePTY(width, height)
+	case common.CmdIOPTY:
+		data, err := common.UnpackBodyIOPTY(r)
+		if err != nil {
+			log.Printf("unpackBodyIOPTY err: %v", err)
+			return
+		}
+		log.Printf("Read CmdIOPTY, tunID %d, %d bytes", tunID, len(data))
+		h.writePTY(data)
+
+	default:
+		log.Printf("unexpected cmd %s", cmd)
 	}
 }

@@ -3,10 +3,8 @@ package agent
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 
-	"github.com/tutils/tnet"
 	"github.com/tutils/tnet/endpoint/common"
 	"github.com/tutils/tnet/tun"
 )
@@ -24,86 +22,65 @@ func New(opts ...Option) *Agent {
 	}
 }
 
+// wrapTun 为隧道连接加上解密
+func (a *Agent) wrapTun(conn tun.Conn) tun.Conn {
+	if crypt := a.opts.tunCrypt; crypt != nil {
+		return common.NewTransportConn(conn, crypt.NewDecoder(conn), crypt.NewEncoder(conn))
+	}
+	return conn
+}
+
 // Serve starts agent
 func (a *Agent) Serve(ctx context.Context) error {
-	if tunClient := a.opts.tunClient; tunClient != nil {
-		log.Println("start tun client (reverse mode)")
-		defer log.Println("tun client exit")
-		h := a.opts.tunHandlerNewer(a)
-		return tunClient.DialAndServe(ctx, h)
+	opts := &a.opts
+
+	isDialer := opts.tunClient != nil
+	if !isDialer && opts.tunServer == nil {
+		return fmt.Errorf("neither tunnel client nor server is configured")
 	}
 
-	if tunServer := a.opts.tunServer; tunServer != nil {
+	// 正向模式：同一个 agent 可以被多个 proxy 同时连接。
+	// 每个 proxy 有各自的会话 ID、各自的流与连接，互不干扰，
+	// 所以这里按对端分派会话，而不是只维护一个会话。
+	if !isDialer {
 		log.Println("start tun server")
 		defer log.Println("tun server exit")
-		h := a.opts.tunHandlerNewer(a)
-		return tunServer.ListenAndServe(ctx, h)
+		return common.ServeSessions(ctx, opts.tunServer, common.ServeOptions{
+			Retry:          opts.retry,
+			BufferSize:     opts.bufferSize,
+			AcceptNewPeers: true,
+			WrapConn:       a.wrapTun,
+			PeerOptions: func() []common.SessionOption {
+				return []common.SessionOption{
+					common.WithHandlerNewer(func(sess *common.Session) (common.FrameHandler, func()) {
+						h := newAgentHandler(a, ctx, sess)
+						return h, h.onPeerFresh
+					}),
+				}
+			},
+		})
 	}
 
-	return fmt.Errorf("neither tunnel client nor server is configured")
-}
-
-var _ tun.Handler = (*agentTunHandler)(nil)
-
-type agentTunHandler struct {
-	a *Agent
-}
-
-func NewTCPAgentTunHandler(a *Agent) tun.Handler {
-	return &agentTunHandler{
-		a: a,
-	}
-}
-
-// ServeTun implements tun.Handler.
-func (h *agentTunHandler) ServeTun(ctx context.Context, r io.Reader, w io.Writer) {
-	log.Println("new tun connection")
-	defer log.Println("tun connection closed")
-
-	opts := &h.a.opts
-
-	// new tun connection
-	var tunr io.Reader
-	if crypt := opts.tunCrypt; crypt != nil {
-		tunr = crypt.NewDecoder(r)
-	} else {
-		tunr = r
-	}
-
-	var tunw io.Writer
-	if crypt := opts.tunCrypt; crypt != nil {
-		tunw = crypt.NewEncoder(w)
-	} else {
-		tunw = w
-	}
-	tunw = tnet.NewSyncWriter(tunw)
-
-	// sync tunID
-	isServer := opts.tunServer != nil
-	tunID, err := common.SyncTunID(ctx, isServer, tunr, tunw)
-	if err != nil {
-		return
-	}
-
-	// recv config: connect to
-	cmd, err := common.UnpackHeader(tunr)
-	if err != nil {
-		log.Println("unpackHeader err", err)
-		return
-	}
-
-	switch cmd {
-	case common.CmdConfig:
-		h.agentTCP(ctx, tunID, tunr, tunw)
-	case common.CmdConnectPTY:
-		if !opts.enabledExecute {
-			log.Println("CmdConnectPTY not enabled", err)
-			return
+	// 反向模式：agent 主动连一个 proxy，只维护一个会话
+	var handler *agentHandler
+	sess := common.NewSession(
+		common.WithIsDialer(true),
+		common.WithBufferSize(opts.bufferSize),
+		common.WithRetry(opts.retry),
+		common.WithTransportWrapper(a.wrapTun),
+		common.WithHandlerNewer(func(s *common.Session) (common.FrameHandler, func()) {
+			handler = newAgentHandler(a, ctx, s)
+			return handler, handler.onPeerFresh
+		}),
+	)
+	defer sess.Close()
+	defer func() {
+		if handler != nil {
+			handler.closePTY()
 		}
-		h.agentPTY(ctx, tunID, tunr, tunw)
-	default:
+	}()
 
-		log.Println("invalid cmd")
-		return
-	}
+	log.Println("start tun client (reverse mode)")
+	defer log.Println("tun client exit")
+	return sess.ServeDial(ctx, opts.tunClient.Dial)
 }

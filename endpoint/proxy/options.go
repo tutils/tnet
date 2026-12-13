@@ -3,6 +3,7 @@ package proxy
 import (
 	"github.com/tutils/tnet/counter"
 	"github.com/tutils/tnet/crypt"
+	"github.com/tutils/tnet/endpoint/common"
 	"github.com/tutils/tnet/tun"
 )
 
@@ -10,7 +11,6 @@ import (
 type Options struct {
 	tunClient       tun.Client // for normal mode
 	tunServer       tun.Server // for reverse mode
-	tunHandlerNewer ProxyTunHandlerNewer
 	tunCrypt        crypt.Crypt
 	listenAddr      string
 	connectAddr     string
@@ -19,6 +19,8 @@ type Options struct {
 	downloadCounter counter.Counter
 	uploadCounter   counter.Counter
 	dumpDir         string
+	bufferSize      int
+	retry           common.RetryPolicy
 }
 
 // Option is option setter for proxy
@@ -48,12 +50,17 @@ func WithTunServer(server tun.Server) Option {
 	}
 }
 
-type ProxyTunHandlerNewer func(p *Proxy) tun.Handler
-
-// WithTunHandlerNewer sets tunnel handler newer opt
-func WithTunHandlerNewer(newer ProxyTunHandlerNewer) Option {
+// WithBufferSize sets the max buffer size of one stream direction opt
+func WithBufferSize(size int) Option {
 	return func(opts *Options) {
-		opts.tunHandlerNewer = newer
+		opts.bufferSize = size
+	}
+}
+
+// WithRetryPolicy sets the tunnel reconnect policy opt
+func WithRetryPolicy(policy common.RetryPolicy) Option {
+	return func(opts *Options) {
+		opts.retry = policy
 	}
 }
 

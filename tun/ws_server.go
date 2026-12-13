@@ -1,10 +1,9 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -50,60 +49,6 @@ var (
 	}
 )
 
-var eofReader = bytes.NewReader(nil)
-
-type wsReader struct {
-	conn *websocket.Conn
-	r    io.Reader
-}
-
-func (wsr *wsReader) Read(p []byte) (n int, err error) {
-	defer func() {
-		if n > 0 {
-			updateReadDeadline(wsr.conn)
-		}
-	}()
-	n, err = wsr.r.Read(p)
-	if err == io.EOF {
-		for {
-			var typ int
-			typ, wsr.r, err = wsr.conn.NextReader()
-			if err != nil {
-				return 0, err
-			}
-			if typ == websocket.BinaryMessage {
-				return wsr.r.Read(p)
-			}
-			if _, err := io.ReadAll(wsr.r); err != nil {
-				return 0, err
-			}
-		}
-	}
-	return n, err
-}
-
-func newWsReader(conn *websocket.Conn) io.Reader {
-	return &wsReader{
-		conn: conn,
-		r:    eofReader,
-	}
-}
-
-type wsWriter struct {
-	conn *websocket.Conn
-}
-
-func (wsw *wsWriter) Write(p []byte) (n int, err error) {
-	err = wsw.conn.WriteMessage(websocket.BinaryMessage, p)
-	return len(p), err
-}
-
-func newWsWriter(conn *websocket.Conn) io.Writer {
-	return &wsWriter{
-		conn: conn,
-	}
-}
-
 var _ Server = &wsServer{}
 
 type wsServer struct {
@@ -115,17 +60,10 @@ func (s *wsServer) serveHTTP(h Handler, w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	c := newWsConn(conn)
 
-	wsr := newWsReader(conn)
-	wsw := newWsWriter(conn)
-	ctx := r.Context()
-
-	done := make(chan struct{})
-	go startPing(conn, done)
-	h.ServeTun(ctx, wsr, wsw)
-
-	close(done)
+	// 连接的所有权交给 handler，由它负责关闭
+	h.ServeTun(r.Context(), c)
 }
 
 func (s *wsServer) ListenAndServe(ctx context.Context, h Handler) error {
@@ -139,7 +77,6 @@ func (s *wsServer) ListenAndServe(ctx context.Context, h Handler) error {
 	})
 	var connID int64
 	srv := &http.Server{
-		Addr:    addr.host(),
 		Handler: mux,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			connID++
@@ -147,20 +84,37 @@ func (s *wsServer) ListenAndServe(ctx context.Context, h Handler) error {
 		},
 	}
 
-	// Start server in a goroutine
+	// 先同步监听，绑定失败要立刻返回给调用方
+	ln, err := net.Listen("tcp", addr.host())
+	if err != nil {
+		log.Printf("tun server listen on %s failed: %v", addr.host(), err)
+		return err
+	}
+	log.Printf("tun server listen on %s", ln.Addr().String())
+
+	serveErr := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			// Don't return error here, we'll handle it via the context cancel
-		}
+		serveErr <- srv.Serve(ln)
 	}()
 
-	// Wait for context cancellation
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		if err != nil && err != http.ErrServerClosed {
+			return err
+		}
+	}
 
 	// Shutdown the server gracefully
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
+	// Shutdown 不会关闭仍被 handler 持有的连接，会话结束时强制关闭
+	_ = srv.Close()
+	if err == context.DeadlineExceeded {
+		err = nil
+	}
+	return err
 }
 
 // ConnIDContextKey is context key of connID
@@ -173,31 +127,4 @@ func newWsServer(opts ...ServerOption) Server {
 		opts: *opt,
 	}
 	return s
-}
-
-const readTimeout = time.Second * 15
-const pingPeriod = time.Second * 10
-const writeTimeout = time.Second * 5
-
-func updateReadDeadline(conn *websocket.Conn) {
-	conn.SetReadDeadline(time.Now().Add(readTimeout))
-}
-
-func startPing(conn *websocket.Conn, done chan struct{}) {
-	conn.SetReadDeadline(time.Now().Add(readTimeout))
-	conn.SetPongHandler(func(string) error {
-		updateReadDeadline(conn)
-		return nil
-	})
-	ticker := time.NewTicker(pingPeriod)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			// log.Println("@@send ping")
-			conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(writeTimeout))
-		case <-done:
-			return
-		}
-	}
 }

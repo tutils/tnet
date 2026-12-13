@@ -2,16 +2,18 @@ package agent
 
 import (
 	"github.com/tutils/tnet/crypt"
+	"github.com/tutils/tnet/endpoint/common"
 	"github.com/tutils/tnet/tun"
 )
 
 // Options is the options of endpoint
 type Options struct {
-	tunServer       tun.Server // for normal mode
-	tunClient       tun.Client // for reverse mode
-	tunHandlerNewer AgentTunHandlerNewer
-	tunCrypt        crypt.Crypt
-	enabledExecute  bool
+	tunServer      tun.Server // for normal mode
+	tunClient      tun.Client // for reverse mode
+	tunCrypt       crypt.Crypt
+	enabledExecute bool
+	bufferSize     int
+	retry          common.RetryPolicy
 }
 
 // Option is option setter for agent
@@ -39,12 +41,17 @@ func WithTunClient(client tun.Client) Option {
 	}
 }
 
-type AgentTunHandlerNewer func(p *Agent) tun.Handler
-
-// WithTunHandlerNewer sets tunnel handler newer opt
-func WithTunHandlerNewer(newer AgentTunHandlerNewer) Option {
+// WithBufferSize sets the max buffer size of one stream direction opt
+func WithBufferSize(size int) Option {
 	return func(opts *Options) {
-		opts.tunHandlerNewer = newer
+		opts.bufferSize = size
+	}
+}
+
+// WithRetryPolicy sets the tunnel reconnect policy opt
+func WithRetryPolicy(policy common.RetryPolicy) Option {
+	return func(opts *Options) {
+		opts.retry = policy
 	}
 }
 
