@@ -23,7 +23,7 @@ const testCryptKey = 816559
 const testBufferSize = 256 << 10
 
 // retryFast 是测试用的快速重连策略
-var retryFast = common.NewRetryPolicy(20, 50*time.Millisecond)
+var retryFast = common.NewRetryPolicy(20, 50*time.Millisecond, 0)
 
 // 隧道方向：正常模式由 proxy 拨号，反向模式由 agent 拨号
 type tunnelMode int
@@ -152,7 +152,7 @@ func startAgent(t *testing.T, env *tunnelEnv) {
 func TestTunnelResumeKeepsStream(t *testing.T) {
 	for _, mode := range []tunnelMode{modeNormal, modeReverse} {
 		t.Run(mode.String(), func(t *testing.T) {
-			env := startEnv(t, mode, common.NewRetryPolicy(20, 50*time.Millisecond))
+			env := startEnv(t, mode, common.NewRetryPolicy(20, 50*time.Millisecond, 0))
 			waitForEcho(t, env.proxyAddr, 15*time.Second)
 
 			conn, err := net.Dial("tcp", env.proxyAddr)
@@ -284,7 +284,7 @@ func TestTunnelRetriesExhaustedClosesLocalConn(t *testing.T) {
 
 // TestTunnelPeerRestartDiscardsStreams 验证 agent 重启后 proxy 丢弃旧流并恢复服务
 func TestTunnelPeerRestartDiscardsStreams(t *testing.T) {
-	env := startEnv(t, modeNormal, common.NewRetryPolicy(20, 50*time.Millisecond))
+	env := startEnv(t, modeNormal, common.NewRetryPolicy(20, 50*time.Millisecond, 0))
 	waitForEcho(t, env.proxyAddr, 15*time.Second)
 
 	conn, err := net.Dial("tcp", env.proxyAddr)

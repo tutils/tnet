@@ -20,6 +20,7 @@ var (
 	tunClientConnectAddress string
 	tunReconnectRetries     int
 	tunReconnectInterval    time.Duration
+	tunReconnectTimeout     time.Duration
 	tunBufferSize           int
 )
 

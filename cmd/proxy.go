@@ -58,7 +58,7 @@ var proxyCmd = &cobra.Command{
 			proxy.WithUploadCounter(period.NewPeriodCounter(time.Second)),
 			proxy.WithDumpDir(dumpDir),
 			proxy.WithBufferSize(tunBufferSize),
-			proxy.WithRetryPolicy(common.NewRetryPolicy(tunReconnectRetries, tunReconnectInterval)),
+			proxy.WithRetryPolicy(common.NewRetryPolicy(tunReconnectRetries, tunReconnectInterval, tunReconnectTimeout)),
 		)
 
 		// backoff
@@ -115,9 +115,10 @@ func init() {
 	flags.StringVarP(&tunServerListenAddress, "tunnel-listen", "", "", "tunnel server listening address (for reverse mode)")
 	flags.Int64VarP(&xorCryptSeed, "crypt-key", "k", defaultXorCryptSeed, "crypt key")
 	flags.StringVarP(&dumpDir, "dump-dir", "d", "", "dump traffic to files in this directory")
-	flags.IntVarP(&tunReconnectRetries, "tun-reconnect-retries", "", common.DefaultReconnectRetries, "close both sides after this many consecutive tunnel reconnect failures, <=0 for unlimited")
+	flags.IntVarP(&tunReconnectRetries, "tun-reconnect-retries", "", common.DefaultReconnectRetries, "close both sides after this many consecutive tunnel reconnect failures, <=0 for no count limit")
 	flags.DurationVarP(&tunReconnectInterval, "tun-reconnect-interval", "", common.DefaultReconnectInterval, "initial interval between tunnel reconnect attempts")
-	flags.IntVarP(&tunBufferSize, "tun-buffer-size", "", common.DefaultBufferSize, "max buffer size per stream direction while the tunnel is disconnected")
+	flags.DurationVarP(&tunReconnectTimeout, "tun-reconnect-timeout", "", common.DefaultReconnectTimeout, "close both sides after the tunnel has been down this long, <=0 for no time limit")
+	flags.IntVarP(&tunBufferSize, "tun-buffer-size", "", common.DefaultBufferSize, "max unconsumed bytes per stream direction; the smaller value of both ends is used")
 
 	proxyCmd.MarkFlagsMutuallyExclusive("tunnel-connect", "tunnel-listen")
 	proxyCmd.MarkFlagsOneRequired("tunnel-connect", "tunnel-listen")

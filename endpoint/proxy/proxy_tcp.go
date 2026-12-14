@@ -126,7 +126,7 @@ func (h *proxyHandler) ServeTCP(ctx context.Context, conn tcp.Conn) {
 }
 
 // HandleFrame 处理来自 agent 的帧，在隧道读协程中按序调用
-func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []byte) {
+func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []byte) error {
 	tunID := h.sess.ID()
 	r := bytes.NewReader(body)
 
@@ -135,13 +135,13 @@ func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		connID, connectResult, err := common.UnpackBodyConnectResult(r)
 		if err != nil {
 			log.Printf("unpackBodyConnectResult err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdConnectResult, connID %d:%d, %v", tunID, connID, connectResult)
 		st, ok := h.sess.Stream(connID)
 		if !ok {
 			log.Printf("connID %d:%d not found", tunID, connID)
-			return
+			return nil
 		}
 		st.SetConnectResult(connectResult)
 
@@ -149,7 +149,7 @@ func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		connID, data, err := common.UnpackBodySend(r)
 		if err != nil {
 			log.Printf("unpackBodySend err: %v", err)
-			return
+			return nil
 		}
 		if c := h.p.opts.downloadCounter; c != nil {
 			log.Printf("Read CmdSend, connID %d:%d, %d bytes, download %s/s",
@@ -160,17 +160,20 @@ func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		st, ok := h.sess.Stream(connID)
 		if !ok {
 			log.Printf("connID %d:%d not found", tunID, connID)
-			return
+			return nil
 		}
 		if err := st.Push(data); err != nil {
 			log.Printf("push data err: %v, connID %d:%d", err, tunID, connID)
+			if common.PushRetryable(err) {
+				return err
+			}
 		}
 
 	case common.CmdClose:
 		connID, err := common.UnpackBodyClose(r)
 		if err != nil {
 			log.Printf("unpackBodyClose err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdClose, connID %d:%d", tunID, connID)
 		if st, ok := h.sess.Stream(connID); ok {
@@ -185,7 +188,7 @@ func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		exitCode, err := common.UnpackBodyClosePTY(r)
 		if err != nil {
 			log.Printf("unpackBodyClosePTY err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdClosePTY, tunID %d, exitCode %d", tunID, exitCode)
 		os.Exit(int(exitCode))
@@ -193,6 +196,7 @@ func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 	default:
 		log.Printf("unexpected cmd %s", cmd)
 	}
+	return nil
 }
 
 // newPipeHooks 创建流量观测钩子：速度日志，以及可选的 dump 文件

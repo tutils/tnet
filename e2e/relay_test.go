@@ -15,12 +15,20 @@ type relay struct {
 	ln     net.Listener
 	target string
 
+	// rate 是每个方向的限速（字节/秒），0 表示不限速
+	rate int
+
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 	down  bool
 }
 
 func newRelay(target string) (*relay, error) {
+	return newThrottledRelay(target, 0)
+}
+
+// newThrottledRelay 创建一个限速中继，模拟带宽有限的跨网链路
+func newThrottledRelay(target string, rate int) (*relay, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -28,10 +36,37 @@ func newRelay(target string) (*relay, error) {
 	r := &relay{
 		ln:     ln,
 		target: target,
+		rate:   rate,
 		conns:  make(map[net.Conn]struct{}),
 	}
 	go r.serve()
 	return r, nil
+}
+
+// throttledCopy 按 rate 字节/秒搬运数据
+func throttledCopy(dst io.Writer, src io.Reader, rate int) {
+	buf := make([]byte, 4<<10)
+	start := time.Now()
+	total := 0
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, ew := dst.Write(buf[:n]); ew != nil {
+				return
+			}
+			total += n
+			due := start.Add(time.Duration(float64(total) / float64(rate) * float64(time.Second)))
+			if d := time.Until(due); d > 0 {
+				time.Sleep(d)
+			} else if d < -100*time.Millisecond {
+				// 空闲过后重新计时，不允许把空闲时间攒成突发
+				start, total = time.Now(), 0
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // Addr 返回中继监听地址
@@ -80,12 +115,24 @@ func (r *relay) handle(c net.Conn) {
 		r.mu.Unlock()
 	}()
 
+	cp := func(dst, src net.Conn) { _, _ = io.Copy(dst, src) }
+	if r.rate > 0 {
+		// 链路慢时数据应该堆在发送端，而不是被中继的内核缓冲吸收掉
+		for _, conn := range []net.Conn{c, up} {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetReadBuffer(32 << 10)
+				_ = tc.SetWriteBuffer(32 << 10)
+			}
+		}
+		cp = func(dst, src net.Conn) { throttledCopy(dst, src, r.rate) }
+	}
+
 	go func() {
-		_, _ = io.Copy(up, c)
+		cp(up, c)
 		_ = up.Close()
 		_ = c.Close()
 	}()
-	_, _ = io.Copy(c, up)
+	cp(c, up)
 	_ = c.Close()
 	_ = up.Close()
 }

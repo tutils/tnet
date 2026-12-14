@@ -31,23 +31,29 @@ type ServeOptions struct {
 type peerSession struct {
 	id       int64
 	sess     *Session
-	incoming chan tun.Conn
+	incoming chan peerConn
 	retire   func()
 }
 
+// peerConn 是一条已读过握手的连接及对端的握手参数
+type peerConn struct {
+	conn  tun.Conn
+	hello Hello
+}
+
 // offer 交出一条新连接，只保留最新的一条
-func (p *peerSession) offer(conn tun.Conn) {
+func (p *peerSession) offer(conn tun.Conn, hello Hello) {
 	for {
 		select {
 		case stale := <-p.incoming:
-			_ = stale.Close()
+			_ = stale.conn.Close()
 			continue
 		default:
 		}
 		break
 	}
 	select {
-	case p.incoming <- conn:
+	case p.incoming <- peerConn{conn: conn, hello: hello}:
 	default:
 		_ = conn.Close()
 	}
@@ -135,7 +141,7 @@ func ServeSessions(ctx context.Context, srv tun.Server, o ServeOptions) error {
 			conn = o.WrapConn(raw)
 		}
 
-		peerID, err := ReadHello(conn)
+		hello, err := ReadHello(conn)
 		if err != nil {
 			log.Printf("tunnel handshake failed: %v", err)
 			mu.Lock()
@@ -151,6 +157,7 @@ func ServeSessions(ctx context.Context, srv tun.Server, o ServeOptions) error {
 			reject   error
 		)
 
+		peerID := hello.SessionID
 		mu.Lock()
 		delete(pending, raw)
 		if shutdown {
@@ -195,7 +202,7 @@ func ServeSessions(ctx context.Context, srv tun.Server, o ServeOptions) error {
 			log.Printf("new tunnel peer %d, serving it in its own session", peerID)
 			go newPeer.serve(ctx, o)
 		}
-		p.offer(conn)
+		p.offer(conn, hello)
 	}
 
 	var runErr error
@@ -246,7 +253,7 @@ func newPeerSession(peerID int64, o *ServeOptions) *peerSession {
 	return &peerSession{
 		id:       peerID,
 		sess:     NewSession(opts...),
-		incoming: make(chan tun.Conn, 1),
+		incoming: make(chan peerConn, 1),
 	}
 }
 
@@ -262,7 +269,7 @@ func waitDone(done <-chan connResult, timeout time.Duration) bool {
 	}
 }
 
-// serve 监督一个对端会话：等待重连、接管新连接、在连续失败过多后放弃
+// serve 监督一个对端会话：等待重连、接管新连接、在断线过久或连续失败过多后放弃
 func (p *peerSession) serve(ctx context.Context, o ServeOptions) {
 	defer func() {
 		_ = p.sess.Close()
@@ -278,12 +285,15 @@ func (p *peerSession) serve(ctx context.Context, o ServeOptions) {
 		waitTimeout = o.Retry.Interval
 	}
 
-	fails := 0
+	var (
+		fails     int
+		downSince = time.Now()
+	)
 	for {
-		var conn tun.Conn
+		var pc peerConn
 		timer := time.NewTimer(waitTimeout)
 		select {
-		case conn = <-p.incoming:
+		case pc = <-p.incoming:
 			timer.Stop()
 		case <-p.sess.Done():
 			timer.Stop()
@@ -293,24 +303,24 @@ func (p *peerSession) serve(ctx context.Context, o ServeOptions) {
 			return
 		case <-timer.C:
 			fails++
-			log.Printf("tunnel peer %d: waiting for reconnect (%d/%d)", p.id, fails, o.Retry.Retries)
-			if o.Retry.exhausted(fails) {
-				log.Printf("tunnel peer %d: giving up after %d failed reconnects", p.id, fails)
+			downFor := time.Since(downSince)
+			log.Printf("tunnel peer %d: waiting for reconnect (%s)", p.id, o.Retry.progress(fails, downFor))
+			if o.Retry.exhausted(fails, downFor) {
+				log.Printf("tunnel peer %d: giving up, connections of this peer are closed", p.id)
 				return
 			}
 			continue
 		}
 
-		done := make(chan connResult, 1)
-		serveConn := func(c tun.Conn) chan connResult {
+		serveConn := func(c peerConn) chan connResult {
 			out := make(chan connResult, 1)
 			go func() {
-				ok, err := p.sess.ServeConnWithPeer(ctx, c, p.id)
+				ok, err := p.sess.ServeConnWithPeer(ctx, c.conn, c.hello)
 				out <- connResult{ok: ok, err: err}
 			}()
 			return out
 		}
-		done = serveConn(conn)
+		done := serveConn(pc)
 
 		var (
 			result    connResult
@@ -343,20 +353,19 @@ func (p *peerSession) serve(ctx context.Context, o ServeOptions) {
 		if ctx.Err() != nil || p.sess.isClosed() {
 			return
 		}
-		if preempted {
+		if preempted || result.ok {
 			fails = 0
+			downSince = time.Now()
+			if !preempted {
+				log.Printf("tunnel peer %d disconnected: %v, waiting for reconnect", p.id, result.err)
+			}
 			continue
 		}
-		switch {
-		case result.ok:
-			fails = 0
-			log.Printf("tunnel peer %d disconnected: %v, waiting for reconnect", p.id, result.err)
-		default:
-			fails++
-			log.Printf("tunnel peer %d connection rejected (%d/%d): %v", p.id, fails, o.Retry.Retries, result.err)
-			if o.Retry.exhausted(fails) {
-				return
-			}
+		fails++
+		downFor := time.Since(downSince)
+		log.Printf("tunnel peer %d connection rejected (%s): %v", p.id, o.Retry.progress(fails, downFor), result.err)
+		if o.Retry.exhausted(fails, downFor) {
+			return
 		}
 	}
 }

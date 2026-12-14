@@ -117,7 +117,7 @@ func (h *agentHandler) sendConnectResult(ctx context.Context, st *common.Stream,
 }
 
 // HandleFrame 处理来自 proxy 的帧，在隧道读协程中按序调用
-func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []byte) {
+func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []byte) error {
 	tunID := h.sess.ID()
 	r := bytes.NewReader(body)
 
@@ -126,7 +126,7 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		connectAddr, err := common.UnpackBodyConfig(r)
 		if err != nil {
 			log.Printf("unpackBodyConfig err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdConfig, connectAddr %s", connectAddr)
 		h.setConnectAddr(connectAddr)
@@ -135,7 +135,7 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		connID, err := common.UnpackBodyConnect(r)
 		if err != nil {
 			log.Printf("unpackBodyConnect err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdConnect, connID %d:%d", tunID, connID)
 		st := h.sess.OpenStream(connID)
@@ -145,23 +145,26 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		connID, data, err := common.UnpackBodySend(r)
 		if err != nil {
 			log.Printf("unpackBodySend err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdSend, connID %d:%d, %d bytes", tunID, connID, len(data))
 		st, ok := h.sess.Stream(connID)
 		if !ok {
 			log.Printf("connID %d:%d not found", tunID, connID)
-			return
+			return nil
 		}
 		if err := st.Push(data); err != nil {
 			log.Printf("push data err: %v, connID %d:%d", err, tunID, connID)
+			if common.PushRetryable(err) {
+				return err
+			}
 		}
 
 	case common.CmdClose:
 		connID, err := common.UnpackBodyClose(r)
 		if err != nil {
 			log.Printf("unpackBodyClose err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdClose, connID %d:%d", tunID, connID)
 		if st, ok := h.sess.Stream(connID); ok {
@@ -174,7 +177,7 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		width, height, err := common.UnpackBodyResizePTY(r)
 		if err != nil {
 			log.Printf("unpackBodyResizePTY err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdResizePTY, tunID %d, size %dx%d", tunID, width, height)
 		h.resizePTY(width, height)
@@ -182,7 +185,7 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		data, err := common.UnpackBodyIOPTY(r)
 		if err != nil {
 			log.Printf("unpackBodyIOPTY err: %v", err)
-			return
+			return nil
 		}
 		log.Printf("Read CmdIOPTY, tunID %d, %d bytes", tunID, len(data))
 		h.writePTY(data)
@@ -190,4 +193,5 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 	default:
 		log.Printf("unexpected cmd %s", cmd)
 	}
+	return nil
 }

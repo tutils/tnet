@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 )
 
 // Cmd is command code of tunnel packet
@@ -44,6 +45,7 @@ var cmdNames = map[Cmd]string{
 	CmdHello:            "CmdHello",
 	CmdHelloResult:      "CmdHelloResult",
 	CmdAck:              "CmdAck",
+	CmdCredit:           "CmdCredit",
 }
 
 func (cmd Cmd) String() string {
@@ -117,20 +119,53 @@ func UnpackFrameHeader(r io.Reader) (cmd Cmd, seq uint64, bodyLen int, err error
 	return cmd, seq, bodyLen, err
 }
 
+// Hello 是握手时双方交换的会话参数
+type Hello struct {
+	// SessionID 是发送方的会话 ID，用于识别对端是否重启
+	SessionID int64
+	// BufferSize 是发送方每条流的接收缓冲上限。
+	// 对端的发送窗口不能超过它，否则本端缓冲会被塞满。
+	BufferSize int
+}
+
+func packHello(w io.Writer, h Hello) error {
+	size := h.BufferSize
+	if size < 0 {
+		size = 0
+	}
+	if size > math.MaxUint32 {
+		size = math.MaxUint32
+	}
+	var b [8 + 4]byte
+	binary.BigEndian.PutUint64(b[0:8], uint64(h.SessionID))
+	binary.BigEndian.PutUint32(b[8:12], uint32(size))
+	_, err := w.Write(b[:])
+	return err
+}
+
+func unpackHello(r io.Reader) (h Hello, err error) {
+	var b [8 + 4]byte
+	if _, err = io.ReadFull(r, b[:]); err != nil {
+		return Hello{}, err
+	}
+	h.SessionID = int64(binary.BigEndian.Uint64(b[0:8]))
+	h.BufferSize = int(binary.BigEndian.Uint32(b[8:12]))
+	return h, nil
+}
+
 // PackBodyHello 打包 CmdHello 帧体
-func PackBodyHello(w io.Writer, sessionID int64) error {
-	return binary.Write(w, binary.BigEndian, sessionID)
+func PackBodyHello(w io.Writer, h Hello) error {
+	return packHello(w, h)
 }
 
 // UnpackBodyHello 解包 CmdHello 帧体
-func UnpackBodyHello(r io.Reader) (sessionID int64, err error) {
-	err = binary.Read(r, binary.BigEndian, &sessionID)
-	return sessionID, err
+func UnpackBodyHello(r io.Reader) (Hello, error) {
+	return unpackHello(r)
 }
 
 // PackBodyHelloResult 打包 CmdHelloResult 帧体
-func PackBodyHelloResult(w io.Writer, sessionID int64, helloErr error) error {
-	if err := binary.Write(w, binary.BigEndian, sessionID); err != nil {
+func PackBodyHelloResult(w io.Writer, h Hello, helloErr error) error {
+	if err := packHello(w, h); err != nil {
 		return err
 	}
 	if helloErr != nil {
@@ -146,22 +181,22 @@ func PackBodyHelloResult(w io.Writer, sessionID int64, helloErr error) error {
 }
 
 // UnpackBodyHelloResult 解包 CmdHelloResult 帧体
-func UnpackBodyHelloResult(r io.Reader) (sessionID int64, helloErr error, err error) {
-	if err = binary.Read(r, binary.BigEndian, &sessionID); err != nil {
-		return 0, nil, err
+func UnpackBodyHelloResult(r io.Reader) (h Hello, helloErr error, err error) {
+	if h, err = unpackHello(r); err != nil {
+		return Hello{}, nil, err
 	}
 	var n int16
 	if err = binary.Read(r, binary.BigEndian, &n); err != nil {
-		return 0, nil, err
+		return Hello{}, nil, err
 	}
 	if n > 0 {
 		b := make([]byte, n)
 		if _, err = io.ReadFull(r, b); err != nil {
-			return 0, nil, err
+			return Hello{}, nil, err
 		}
 		helloErr = errors.New(string(b))
 	}
-	return sessionID, helloErr, nil
+	return h, helloErr, nil
 }
 
 // PackBodyAck 打包 CmdAck 帧体

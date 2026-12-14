@@ -175,6 +175,11 @@ type Stream struct {
 	sent     int64
 	consumed int64
 
+	// 以下由 sess.mu 保护：本流待调度的帧，以及是否已排进会话的轮转队列
+	pending []*outFrame
+	queued  bool
+	peerGen uint64 // 创建时的对端会话代次，对端重启后本流作废
+
 	// 接收方向：consumedAll 是本端已写入本地连接的累计字节，
 	// creditPublished 是已回报给对端的值。
 	creditMu        sync.Mutex
@@ -258,8 +263,7 @@ func (st *Stream) send(cmd Cmd, budget int, pack func(io.Writer) error) error {
 	if err != nil {
 		return err
 	}
-	limit := int64(st.sess.opts.bufferSize)
-	for budget > 0 && st.sent-st.consumed > 0 && st.sent-st.consumed+int64(budget) > limit {
+	for budget > 0 && st.sent-st.consumed > 0 && st.sent-st.consumed+int64(budget) > int64(st.sess.sendWindow()) {
 		if st.isDead() {
 			return ErrStreamClosed
 		}
@@ -268,7 +272,7 @@ func (st *Stream) send(cmd Cmd, budget int, pack func(io.Writer) error) error {
 	if st.isDead() {
 		return ErrStreamClosed
 	}
-	if err := st.sess.enqueue(frame, st, len(frame)); err != nil {
+	if err := st.sess.enqueue(frame, st); err != nil {
 		return err
 	}
 	st.sent += int64(budget)
@@ -319,10 +323,17 @@ func (st *Stream) commitCredit(v int64) {
 }
 
 // Push 放入隧道方向收到的数据。
-// 正常情况下发送窗口保证缓冲不会满；万一长时间无法写入本地连接则返回错误，
-// 由调用方（隧道读协程）丢弃当前连接并重连，避免整条隧道被单条流卡死。
+// 发送窗口取两端缓冲的较小值，正常情况下缓冲不会满；万一长时间无法写入本地连接则返回错误，
+// 调用方（帧处理器）应把错误返回给会话，由会话丢弃当前连接并让对端重传，
+// 避免整条隧道被单条流卡死，也避免这段数据丢失。
+// 流已关闭时返回 ErrStreamClosed，此时数据已无处可去，调用方可以忽略。
 func (st *Stream) Push(data []byte) error {
 	return st.in.Push(data, stallTimeout, st.sess.pushAbort())
+}
+
+// PushRetryable 判断 Push 的错误是否值得让对端重传
+func PushRetryable(err error) bool {
+	return err != nil && !errors.Is(err, ErrStreamClosed)
 }
 
 // SetConnectResult 记录 CmdConnectResult 的结果
@@ -379,8 +390,9 @@ func (st *Stream) close() {
 	st.in.Kill(ErrStreamClosed)
 	st.sendCond.Broadcast()
 	if !silent {
-		// 通知对端关闭；不带流归属，避免关闭动作被发送预算阻塞
-		_ = st.sess.Send(CmdClose, nil, func(w io.Writer) error {
+		// 通知对端关闭。必须排在本流的队列里：控制帧会插队，
+		// 走控制队列的话 CmdClose 可能赶在本流尚未发出的数据前面，对端会截断数据。
+		_ = st.sess.Send(CmdClose, st, func(w io.Writer) error {
 			return PackBodyClose(w, st.id)
 		})
 	}

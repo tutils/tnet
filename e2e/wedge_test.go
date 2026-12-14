@@ -100,7 +100,7 @@ func TestTunnelRecoversWhenListenerStreamIsStuck(t *testing.T) {
 	for _, mode := range []tunnelMode{modeNormal, modeReverse} {
 		t.Run(mode.String(), func(t *testing.T) {
 			target, accepted := blackHoleServer(t)
-			env := startEnvWithTarget(t, mode, common.NewRetryPolicy(20, 50*time.Millisecond), target)
+			env := startEnvWithTarget(t, mode, common.NewRetryPolicy(20, 50*time.Millisecond, 0), target)
 
 			waitForListener(t, env.proxyAddr, 15*time.Second)
 

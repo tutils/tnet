@@ -202,7 +202,14 @@ The tunnel between `proxy` and `agent` is the only long-lived remote link. When 
   reconnecting. Frames already delivered are dropped by sequence number, so no byte is lost or duplicated;
 - flow control is per stream: the receiver reports how much it has actually written to the local
   connection (`CmdCredit`), so a slow or stuck client only throttles its own stream instead of blocking
-  the tunnel; a stream that stays blocked for 10s is treated as a dead link and reconnected;
+  the tunnel. The window is the smaller `--tun-buffer-size` of both ends (exchanged in the handshake), so
+  the two ends may be configured differently;
+- streams share the tunnel fairly: frames are scheduled round-robin across streams, and the amount of
+  data written to the link but not yet acknowledged is kept near twice the measured bandwidth-delay
+  product. A bulk download therefore cannot queue megabytes ahead of an interactive connection, which
+  waits about one round trip instead of seconds;
+- a frame the receiver cannot deliver (its stream stays blocked for 10s) is not acknowledged: the
+  connection is dropped and the frame is replayed after reconnecting instead of being lost;
 - a tunnel that stops acknowledging data (a half-open link cannot report its own death) is dropped after
   10s without progress and resumed the same way;
 - when the dialing side reconnects while the listening side still holds the old connection, the listener
@@ -210,14 +217,20 @@ The tunnel between `proxy` and `agent` is the only long-lived remote link. When 
   handshake times out and is never counted as a failed retry);
 - each peer has its own session: one `agent` can be connected by many `proxy` instances at the same time
   (each with its own `--connect` target), and they never take over each other's tunnel;
-- the retry budget is per peer: after `--tun-reconnect-retries` consecutive failed reconnects that peer's
-  connections are dropped on both sides, while the listening side keeps running and accepts new peers.
+- the retry budget is per peer: once the tunnel has been down for `--tun-reconnect-timeout` (or after
+  `--tun-reconnect-retries` consecutive failures, if set) that peer's connections are dropped on both sides,
+  while the listening side keeps running and accepts new peers. The time limit is the default because
+  both ends measure it the same way, so they give up at about the same moment.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--tun-reconnect-retries` | `10` | consecutive reconnect failures tolerated before both sides are closed, `<=0` retries forever |
+| `--tun-reconnect-timeout` | `5m` | how long the tunnel may stay down before both sides are closed, `<=0` for no time limit |
+| `--tun-reconnect-retries` | `0` | consecutive reconnect failures tolerated before both sides are closed, `<=0` for no count limit |
 | `--tun-reconnect-interval` | `500ms` | first retry delay, doubled on every failure up to 5s |
-| `--tun-buffer-size` | `4MiB` | per-stream window: bytes sent but not yet consumed by the peer; beyond that the local connection is blocked (backpressure) |
+| `--tun-buffer-size` | `4MiB` | per-stream window: bytes sent but not yet consumed by the peer; beyond that the local connection is blocked (backpressure). The smaller value of both ends is used |
+
+With both limits set to `<=0` the tunnel is retried forever; a peer that is gone for good then keeps its
+connections to the target service open on the listening side.
 
 Proxy and agent must run the same version: tunnel frames carry sequence numbers, acknowledgements and
 per-stream credits, so a tunnel peer from an older release cannot be mixed with a new one.

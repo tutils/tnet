@@ -20,8 +20,12 @@ import (
 const (
 	// DefaultBufferSize 是每个流单方向的最大缓冲字节数
 	DefaultBufferSize = 4 << 20
-	// DefaultReconnectRetries 是隧道连续重连失败多少次后放弃两侧连接
-	DefaultReconnectRetries = 10
+	// DefaultReconnectRetries 是隧道连续重连失败多少次后放弃两侧连接，0 表示不按次数限制。
+	// 两端计数的单位不同（拨号方按拨号次数，监听方按等待窗口），按次数限制时两端放弃的时间对不上，
+	// 所以默认只按断线时长限制。
+	DefaultReconnectRetries = 0
+	// DefaultReconnectTimeout 是隧道断线多久后放弃两侧连接
+	DefaultReconnectTimeout = 5 * time.Minute
 	// DefaultReconnectInterval 是首次重连的等待时间
 	DefaultReconnectInterval = 500 * time.Millisecond
 	// DefaultReconnectMaxInterval 是重连等待时间的上限
@@ -58,6 +62,8 @@ type RetryPolicy struct {
 	Interval time.Duration
 	// MaxInterval 是等待时间上限
 	MaxInterval time.Duration
+	// Timeout 是隧道持续断开多久后放弃，<=0 表示不按时长限制
+	Timeout time.Duration
 }
 
 // delay 返回第 attempt 次（从 0 开始）重连前的等待时间
@@ -81,12 +87,29 @@ func (p RetryPolicy) delay(attempt int) time.Duration {
 	return d
 }
 
-func (p RetryPolicy) exhausted(fails int) bool {
-	return p.Retries > 0 && fails >= p.Retries
+// exhausted 判断连续失败 fails 次、已断开 downFor 之后是否应当放弃
+func (p RetryPolicy) exhausted(fails int, downFor time.Duration) bool {
+	if p.Retries > 0 && fails >= p.Retries {
+		return true
+	}
+	return p.Timeout > 0 && downFor >= p.Timeout
+}
+
+// progress 描述重连进度，用于日志
+func (p RetryPolicy) progress(fails int, downFor time.Duration) string {
+	s := fmt.Sprintf("attempt %d", fails)
+	if p.Retries > 0 {
+		s = fmt.Sprintf("attempt %d/%d", fails, p.Retries)
+	}
+	s += fmt.Sprintf(", down %v", downFor.Round(time.Second))
+	if p.Timeout > 0 {
+		s += fmt.Sprintf("/%v", p.Timeout)
+	}
+	return s
 }
 
 // NewRetryPolicy 创建重连策略，MaxInterval 取 interval 与默认上限中的较大者
-func NewRetryPolicy(retries int, interval time.Duration) RetryPolicy {
+func NewRetryPolicy(retries int, interval, timeout time.Duration) RetryPolicy {
 	maxInterval := DefaultReconnectMaxInterval
 	if interval > maxInterval {
 		maxInterval = interval
@@ -95,20 +118,23 @@ func NewRetryPolicy(retries int, interval time.Duration) RetryPolicy {
 		Retries:     retries,
 		Interval:    interval,
 		MaxInterval: maxInterval,
+		Timeout:     timeout,
 	}
 }
 
-// FrameHandler 按序处理隧道中收到的帧，回调发生在隧道读协程中
+// FrameHandler 按序处理隧道中收到的帧，回调发生在隧道读协程中。
+// 返回错误表示这一帧没有处理成功：本端不会确认它，而是丢弃当前隧道连接，
+// 由对端在重连后重传。无法处理也不必重试的帧（格式错误、流已关闭）应返回 nil。
 type FrameHandler interface {
-	HandleFrame(ctx context.Context, cmd Cmd, body []byte)
+	HandleFrame(ctx context.Context, cmd Cmd, body []byte) error
 }
 
 // FrameHandlerFunc 把函数适配为 FrameHandler
-type FrameHandlerFunc func(ctx context.Context, cmd Cmd, body []byte)
+type FrameHandlerFunc func(ctx context.Context, cmd Cmd, body []byte) error
 
 // HandleFrame implements FrameHandler
-func (f FrameHandlerFunc) HandleFrame(ctx context.Context, cmd Cmd, body []byte) {
-	f(ctx, cmd, body)
+func (f FrameHandlerFunc) HandleFrame(ctx context.Context, cmd Cmd, body []byte) error {
+	return f(ctx, cmd, body)
 }
 
 // SessionOptions 是会话的选项
@@ -203,8 +229,15 @@ func (t *transport) close() {
 }
 
 type outFrame struct {
-	seq  uint64
+	seq  uint64 // 调度时分配
 	data []byte
+
+	// 以下由 flowCtl 在写出时记录，用于在确认到达时估计带宽与往返时间
+	sentAt      time.Time
+	delivered   int64
+	deliveredAt time.Time
+	retrans     bool
+	probe       bool
 }
 
 // Session 是跨越隧道断线重连而存活的会话。
@@ -215,18 +248,29 @@ type Session struct {
 	opts SessionOptions
 	id   int64 // 本端会话 ID，用于识别对端是否重启
 
-	mu        sync.Mutex
-	cond      *sync.Cond // 发送队列/隧道连接变化
-	streams   map[int64]*Stream
-	outQ      []*outFrame // 未确认的已编码帧
+	mu      sync.Mutex
+	cond    *sync.Cond // 发送队列/隧道连接变化
+	streams map[int64]*Stream
+
+	// 待调度的帧：控制帧优先，各流之间轮转。
+	// 序号在调度时才分配，所以一条流排了再多数据，其他流的帧也只需等一轮。
+	ctrlQ     []*outFrame
+	ctrlBytes int
+	ready     []*Stream // 有待调度帧的流
+
+	outQ      []*outFrame // 已分配序号、未确认的帧
 	baseSeq   uint64      // outQ[0] 的序号
-	nextSeq   uint64      // 已入队的下一帧序号
+	nextSeq   uint64      // 下一个待分配的序号
 	cursor    uint64      // 待写入当前隧道连接的下一帧序号
-	outBytes  int         // 发送队列的总字节数
+	outBytes  int         // outQ 的总字节数
+	sentBytes int         // 当前隧道连接上已写出、未确认的字节数
+	flow      flowCtl     // 限制 sentBytes，避免数据堆在链路上
 	applied   uint64      // 入站已应用的帧数（下一帧期望的序号）
 	acked     uint64      // 已在本连接上回报过的入站确认
 	ackTarget uint64      // 本连接上待回报的入站确认
 	peerID    int64
+	peerBuf   int       // 对端每条流的接收缓冲上限（握手时得知）
+	peerGen   uint64    // 对端会话代次，对端重启时递增
 	lastAck   time.Time // 最近一次收到对端确认的时间
 	lastRead  time.Time // 最近一次读到对端数据的时间
 	transport *transport
@@ -254,6 +298,7 @@ func NewSession(opts ...SessionOption) *Session {
 			Retries:     DefaultReconnectRetries,
 			Interval:    DefaultReconnectInterval,
 			MaxInterval: DefaultReconnectMaxInterval,
+			Timeout:     DefaultReconnectTimeout,
 		},
 	}
 	for _, opt := range opts {
@@ -347,9 +392,21 @@ func (s *Session) OpenStream(id int64) *Stream {
 		st.abandon()
 		return st
 	}
+	st.peerGen = s.peerGen
 	s.streams[id] = st
 	s.mu.Unlock()
 	return st
+}
+
+// sendWindow 返回每条流的发送窗口：不超过本端配置，也不超过对端的接收缓冲
+func (s *Session) sendWindow() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.opts.bufferSize
+	if s.peerBuf > 0 && s.peerBuf < w {
+		w = s.peerBuf
+	}
+	return w
 }
 
 // Stream 查找已登记的流
@@ -385,7 +442,9 @@ func newFrame(cmd Cmd, pack func(io.Writer) error) ([]byte, error) {
 	return body, nil
 }
 
-// Send 编码一帧并放入发送队列。owner 用于计入流的发送预算（可为 nil）。
+// Send 编码一帧并放入发送队列。
+// owner 不为 nil 时帧排在该流的队列里，与该流的数据保持先后顺序（不占流的发送窗口）；
+// 为 nil 时作为控制帧优先发送。
 func (s *Session) Send(cmd Cmd, owner *Stream, pack func(io.Writer) error) error {
 	frame, err := newFrame(cmd, pack)
 	if err != nil {
@@ -397,15 +456,15 @@ func (s *Session) Send(cmd Cmd, owner *Stream, pack func(io.Writer) error) error
 			return err
 		}
 	}
-	return s.enqueue(frame, owner, len(frame))
+	return s.enqueue(frame, owner)
 }
 
-// waitSendBudget 等待发送队列回落到上限之下
+// waitSendBudget 等待待发送的控制帧回落到上限之下
 func (s *Session) waitSendBudget(n int) error {
 	limit := s.opts.bufferSize * 4
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for !s.closed && s.outBytes > 0 && s.outBytes+n > limit {
+	for !s.closed && s.ctrlBytes > 0 && s.ctrlBytes+n > limit {
 		s.cond.Wait()
 	}
 	if s.closed {
@@ -414,27 +473,81 @@ func (s *Session) waitSendBudget(n int) error {
 	return nil
 }
 
-func (s *Session) enqueue(frame []byte, _ *Stream, _ int) error {
+func (s *Session) enqueue(frame []byte, owner *Stream) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return ErrSessionClosed
 	}
-	seq := s.nextSeq
-	s.nextSeq++
-	binary.BigEndian.PutUint64(frame[1:9], seq)
-	s.outQ = append(s.outQ, &outFrame{seq: seq, data: frame})
-	s.outBytes += len(frame)
+	f := &outFrame{data: frame}
+	if owner == nil {
+		s.ctrlQ = append(s.ctrlQ, f)
+		s.ctrlBytes += len(frame)
+	} else {
+		if owner.peerGen != s.peerGen {
+			// 流属于已经重启的对端，新对端不认识它
+			return ErrStreamClosed
+		}
+		owner.pending = append(owner.pending, f)
+		if !owner.queued {
+			owner.queued = true
+			s.ready = append(s.ready, owner)
+		}
+	}
 	s.cond.Broadcast()
-	s.mu.Unlock()
 	return nil
+}
+
+// schedule 取出下一帧并分配序号：控制帧优先，其余按流轮转。需持有 mu。
+func (s *Session) schedule() *outFrame {
+	var f *outFrame
+	switch {
+	case len(s.ctrlQ) > 0:
+		f = s.ctrlQ[0]
+		s.ctrlQ[0] = nil
+		s.ctrlQ = s.ctrlQ[1:]
+		s.ctrlBytes -= len(f.data)
+		s.cond.Broadcast() // 唤醒等待控制帧预算的发送方
+	case len(s.ready) > 0:
+		st := s.ready[0]
+		s.ready[0] = nil
+		s.ready = s.ready[1:]
+		f = st.pending[0]
+		st.pending[0] = nil
+		st.pending = st.pending[1:]
+		if len(st.pending) > 0 {
+			s.ready = append(s.ready, st)
+		} else {
+			st.queued = false
+		}
+	default:
+		return nil
+	}
+	f.seq = s.nextSeq
+	s.nextSeq++
+	binary.BigEndian.PutUint64(f.data[1:9], f.seq)
+	s.outQ = append(s.outQ, f)
+	s.outBytes += len(f.data)
+	return f
+}
+
+// writable 判断写协程现在能否写出一帧。需持有 mu。
+func (s *Session) writable() bool {
+	if s.transport == nil {
+		return false
+	}
+	if s.cursor >= s.nextSeq && len(s.ctrlQ) == 0 && len(s.ready) == 0 {
+		return false
+	}
+	// 在途数据已到上限时等确认；链路空闲时总能写出一帧
+	return s.sentBytes == 0 || s.sentBytes < s.flow.limit()
 }
 
 // writerLoop 把发送队列按序写入当前隧道连接；切换连接后从 baseSeq 重传
 func (s *Session) writerLoop() {
 	for {
 		s.mu.Lock()
-		for !s.closed && (s.transport == nil || s.cursor >= s.nextSeq) {
+		for !s.closed && !s.writable() {
 			s.cond.Wait()
 		}
 		if s.closed {
@@ -442,20 +555,31 @@ func (s *Session) writerLoop() {
 			return
 		}
 		t, gen := s.transport, s.gen
-		idx := int(s.cursor - s.baseSeq)
-		if idx < 0 || idx >= len(s.outQ) {
-			s.cursor = s.baseSeq
+		var f *outFrame
+		if s.cursor < s.nextSeq {
+			// 重传：已分配序号的帧必须按原序号写出
+			f = s.outQ[s.cursor-s.baseSeq]
+		} else {
+			f = s.schedule()
+		}
+		if f == nil {
 			s.mu.Unlock()
 			continue
 		}
-		data := s.outQ[idx].data
+		s.flow.onSend(time.Now(), s.sentBytes, f)
 		s.mu.Unlock()
 
-		err := t.write(data)
+		err := t.write(f.data)
 
 		s.mu.Lock()
 		if err == nil && s.gen == gen {
-			s.cursor++
+			if s.cursor <= f.seq {
+				s.cursor = f.seq + 1
+			}
+			// 写出期间已被确认（对端在旧连接上收到过）的帧不计入在途
+			if f.seq >= s.baseSeq {
+				s.sentBytes += len(f.data)
+			}
 		}
 		s.mu.Unlock()
 
@@ -531,11 +655,17 @@ func (s *Session) flushCredits() {
 // 半开连接（对端已消失但本端仍能写入）不会自行报错，需要靠这里兜底。
 func (s *Session) checkStalled() {
 	s.mu.Lock()
-	if s.closed || s.transport == nil || s.baseSeq >= s.cursor {
+	if s.closed || s.transport == nil || s.baseSeq >= s.cursor || len(s.outQ) == 0 {
 		s.mu.Unlock()
 		return
 	}
-	t, idle := s.transport, time.Since(s.lastAck)
+	// 从“最早未确认帧写出”与“最近一次确认”中较晚的时刻算起。
+	// 只看最近一次确认的话，链路空闲一段时间后写出的第一帧会立刻被判为停滞。
+	since := s.lastAck
+	if first := s.outQ[0]; first.sentAt.After(since) {
+		since = first.sentAt
+	}
+	t, idle := s.transport, time.Since(since)
 	pending := s.cursor - s.baseSeq
 	s.mu.Unlock()
 
@@ -610,20 +740,38 @@ func (s *Session) sendAck() {
 
 // onAck 处理对端的收妥确认，丢弃已送达的帧（重传时不必再发）
 func (s *Session) onAck(seq uint64) {
+	now := time.Now()
 	s.mu.Lock()
-	s.lastAck = time.Now()
+	s.lastAck = now
 	if seq > s.nextSeq {
 		seq = s.nextSeq
 	}
+	acked := 0
+	var last *outFrame
 	for len(s.outQ) > 0 && s.outQ[0].seq < seq {
 		f := s.outQ[0]
+		s.outQ[0] = nil
 		s.outQ = s.outQ[1:]
 		s.baseSeq = f.seq + 1
-		if s.outBytes >= len(f.data) {
-			s.outBytes -= len(f.data)
-		} else {
-			s.outBytes = 0
+		s.outBytes -= len(f.data)
+		if f.seq < s.cursor {
+			s.sentBytes -= len(f.data)
+			acked += len(f.data)
+			last = f
 		}
+	}
+	if s.outBytes < 0 {
+		s.outBytes = 0
+	}
+	if s.sentBytes < 0 {
+		s.sentBytes = 0
+	}
+	// 对端在旧连接上已经收到、本端还没来得及重传的帧不必再发
+	if s.cursor < s.baseSeq {
+		s.cursor = s.baseSeq
+	}
+	if acked > 0 {
+		s.flow.onAck(now, acked, last)
 	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
@@ -645,13 +793,13 @@ func (s *Session) ServeConn(ctx context.Context, conn tun.Conn) (handshakeOK boo
 }
 
 // ServeConnWithPeer 用一条已经读过 CmdHello 的连接服务会话。
-// peerID 是拨号方的会话 ID，由监听方分派连接时确定。
-func (s *Session) ServeConnWithPeer(ctx context.Context, conn tun.Conn, peerID int64) (handshakeOK bool, err error) {
+// peer 是拨号方的握手参数，由监听方分派连接时读出。
+func (s *Session) ServeConnWithPeer(ctx context.Context, conn tun.Conn, peer Hello) (handshakeOK bool, err error) {
 	return s.serveConn(ctx, conn, func(c tun.Conn) error {
 		if err := s.replyHello(c); err != nil {
 			return err
 		}
-		s.adoptPeer(peerID)
+		s.adoptPeer(peer)
 		return nil
 	})
 }
@@ -707,13 +855,18 @@ func (s *Session) serveConn(ctx context.Context, conn tun.Conn, handshake func(t
 	return true, s.readLoop(ctx, t)
 }
 
-// handshakeDialer 拨号方：先发送本端会话 ID，再读取对端会话 ID
+// hello 返回本端的握手参数
+func (s *Session) hello() Hello {
+	return Hello{SessionID: s.id, BufferSize: s.opts.bufferSize}
+}
+
+// handshakeDialer 拨号方：先发送本端握手参数，再读取对端的
 func (s *Session) handshakeDialer(conn tun.Conn) error {
 	buf := &bytes.Buffer{}
 	if err := PackHeader(buf, CmdHello); err != nil {
 		return err
 	}
-	if err := PackBodyHello(buf, s.id); err != nil {
+	if err := PackBodyHello(buf, s.hello()); err != nil {
 		return err
 	}
 	if _, err := conn.Write(buf.Bytes()); err != nil {
@@ -727,35 +880,35 @@ func (s *Session) handshakeDialer(conn tun.Conn) error {
 	if cmd != CmdHelloResult {
 		return fmt.Errorf("%w: expect %s, got %s", ErrProtocol, CmdHelloResult, cmd)
 	}
-	peerID, helloErr, err := UnpackBodyHelloResult(conn)
+	peer, helloErr, err := UnpackBodyHelloResult(conn)
 	if err != nil {
 		return err
 	}
 	if helloErr != nil {
 		return helloErr
 	}
-	s.adoptPeer(peerID)
+	s.adoptPeer(peer)
 	return nil
 }
 
-// ReadHello 读取拨号方握手帧中的会话 ID。
+// ReadHello 读取拨号方的握手参数。
 // 监听方用它先把连接分派到对端对应的会话，再交给该会话服务。
-func ReadHello(conn tun.Conn) (peerID int64, err error) {
+func ReadHello(conn tun.Conn) (Hello, error) {
 	cmd, err := UnpackHeader(conn)
 	if err != nil {
-		return 0, err
+		return Hello{}, err
 	}
 	if cmd != CmdHello {
-		return 0, fmt.Errorf("%w: expect %s, got %s", ErrProtocol, CmdHello, cmd)
+		return Hello{}, fmt.Errorf("%w: expect %s, got %s", ErrProtocol, CmdHello, cmd)
 	}
 	return UnpackBodyHello(conn)
 }
 
-// replyHello 应答拨号方握手，告知本端会话 ID
+// replyHello 应答拨号方握手，告知本端握手参数
 func (s *Session) replyHello(conn tun.Conn) error {
 	buf := &bytes.Buffer{}
 	_ = PackHeader(buf, CmdHelloResult)
-	_ = PackBodyHelloResult(buf, s.id, nil)
+	_ = PackBodyHelloResult(buf, s.hello(), nil)
 	_, err := conn.Write(buf.Bytes())
 	return err
 }
@@ -764,63 +917,76 @@ func (s *Session) replyHello(conn tun.Conn) error {
 func rejectHello(conn tun.Conn, reason error) error {
 	buf := &bytes.Buffer{}
 	_ = PackHeader(buf, CmdHelloResult)
-	_ = PackBodyHelloResult(buf, 0, reason)
+	_ = PackBodyHelloResult(buf, Hello{}, reason)
 	_, err := conn.Write(buf.Bytes())
 	return err
 }
 
-// handshakeListener 监听方：读取对端会话 ID 并应答本端会话 ID
+// handshakeListener 监听方：读取对端握手参数并应答本端的
 func (s *Session) handshakeListener(conn tun.Conn) error {
-	peerID, err := ReadHello(conn)
+	peer, err := ReadHello(conn)
 	if err != nil {
 		return err
 	}
 	if err := s.replyHello(conn); err != nil {
 		return err
 	}
-	s.adoptPeer(peerID)
+	s.adoptPeer(peer)
 	return nil
 }
 
-// adoptPeer 采纳对端会话 ID；与已知会话不同则说明对端重启，丢弃本端的全部流
-func (s *Session) adoptPeer(peerID int64) {
-	if peerID == 0 {
+// adoptPeer 采纳对端的握手参数；会话 ID 与已知的不同说明对端重启，丢弃本端的全部流
+func (s *Session) adoptPeer(peer Hello) {
+	if peer.SessionID == 0 {
 		return
 	}
 
-	var (
-		streams  []*Stream
-		fresh    bool
-		prevPeer int64
-	)
-
 	s.mu.Lock()
-	if s.peerID == peerID && s.peerID != 0 {
+	if peer.BufferSize > 0 {
+		s.peerBuf = peer.BufferSize
+	}
+	if s.peerID == peer.SessionID {
 		s.mu.Unlock()
 		return
 	}
-	fresh = true
-	prevPeer = s.peerID
+	prevPeer := s.peerID
+	if prevPeer == 0 {
+		// 首次握手：还没有任何数据发给过对端，此前打开的流（隧道建立前进来的本地连接）
+		// 原样保留。onPeerFresh 发出的配置是控制帧，会排在这些流的数据之前。
+		s.peerID = peer.SessionID
+		s.mu.Unlock()
+		s.logf("peer session %d established", peer.SessionID)
+		if s.opts.onPeerFresh != nil {
+			s.opts.onPeerFresh()
+		}
+		return
+	}
+	streams := make([]*Stream, 0, len(s.streams))
 	for _, st := range s.streams {
 		streams = append(streams, st)
 	}
 	s.streams = make(map[int64]*Stream)
+	s.ctrlQ, s.ctrlBytes = nil, 0
+	for _, st := range s.ready {
+		st.pending, st.queued = nil, false
+	}
+	s.ready = nil
 	s.outQ = nil
-	s.outBytes = 0
+	s.outBytes, s.sentBytes = 0, 0
 	s.baseSeq, s.nextSeq, s.cursor = 0, 0, 0
 	s.applied, s.acked, s.ackTarget = 0, 0, 0
-	s.peerID = peerID
+	s.peerID = peer.SessionID
+	s.peerGen++
 	s.gen++
 	s.mu.Unlock()
+	s.cond.Broadcast()
 
 	for _, st := range streams {
 		st.abandon()
 	}
-	if fresh {
-		s.logf("peer session %d -> %d, %d stream(s) discarded", prevPeer, peerID, len(streams))
-		if s.opts.onPeerFresh != nil {
-			s.opts.onPeerFresh()
-		}
+	s.logf("peer session %d -> %d, %d stream(s) discarded", prevPeer, peer.SessionID, len(streams))
+	if s.opts.onPeerFresh != nil {
+		s.opts.onPeerFresh()
 	}
 }
 
@@ -832,6 +998,9 @@ func (s *Session) attach(t *transport) {
 	s.gen++
 	// 从队列起点重传：队列里都是对端尚未确认的帧
 	s.cursor = s.baseSeq
+	s.sentBytes = 0
+	// 新连接可能走的是另一条路径，链路估计从头开始
+	s.flow = flowCtl{}
 	// 旧连接上的确认与窗口可能随断线丢失，新连接上要重新通告
 	s.acked = 0
 	s.creditDirty = true
@@ -944,7 +1113,10 @@ func (s *Session) apply(ctx context.Context, t *transport, seq uint64, cmd Cmd, 
 		return err
 	}
 	if h := s.opts.handler; h != nil {
-		h.HandleFrame(ctx, cmd, body)
+		if err := h.HandleFrame(ctx, cmd, body); err != nil {
+			// 不推进序号也不确认：丢弃当前连接，重连后对端从这一帧开始重传
+			return fmt.Errorf("frame %d (%s) not applied: %w", seq, cmd, err)
+		}
 	}
 
 	s.mu.Lock()
@@ -957,7 +1129,10 @@ func (s *Session) apply(ctx context.Context, t *transport, seq uint64, cmd Cmd, 
 
 // ServeDial 反复拨号以维持会话，直到 ctx 结束或连续重连失败次数超限
 func (s *Session) ServeDial(ctx context.Context, dial func(context.Context) (tun.Conn, error)) error {
-	var fails int
+	var (
+		fails     int
+		downSince = time.Now() // 首次拨号也计入断线时长
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -987,12 +1162,14 @@ func (s *Session) ServeDial(ctx context.Context, dial func(context.Context) (tun
 
 		if ok {
 			fails = 0
+			downSince = time.Now()
 			s.logf("tunnel disconnected: %v, reconnecting", err)
 		} else {
 			fails++
 			attempt = fails - 1
-			s.logf("tunnel reconnect failed (%d/%d): %v", fails, s.opts.retry.Retries, err)
-			if s.opts.retry.exhausted(fails) {
+			downFor := time.Since(downSince)
+			s.logf("tunnel reconnect failed (%s): %v", s.opts.retry.progress(fails, downFor), err)
+			if s.opts.retry.exhausted(fails, downFor) {
 				return fmt.Errorf("%w: %v", ErrRetriesExhausted, err)
 			}
 		}
@@ -1033,8 +1210,9 @@ func (s *Session) Close() error {
 		streams = append(streams, st)
 	}
 	s.streams = make(map[int64]*Stream)
+	s.ctrlQ, s.ctrlBytes, s.ready = nil, 0, nil
 	s.outQ = nil
-	s.outBytes = 0
+	s.outBytes, s.sentBytes = 0, 0
 	s.mu.Unlock()
 
 	close(s.done)

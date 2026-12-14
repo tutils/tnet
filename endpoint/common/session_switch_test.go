@@ -151,6 +151,9 @@ func TestSessionPeerRestartDiscardsStreams(t *testing.T) {
 	defer s.Close()
 
 	fresh := make(chan struct{}, 1)
+	// 先与一个对端建立会话，之后会话 ID 变化才是对端重启
+	s.adoptPeer(Hello{SessionID: 41})
+
 	opt := WithOnPeerFresh(func() { fresh <- struct{}{} })
 	opt(&s.opts)
 
@@ -164,7 +167,7 @@ func TestSessionPeerRestartDiscardsStreams(t *testing.T) {
 		t.Fatalf("send: %v", err)
 	}
 
-	s.adoptPeer(42)
+	s.adoptPeer(Hello{SessionID: 42})
 	if err := s.Send(CmdConfig, nil, func(w io.Writer) error {
 		return PackBodyConfig(w, "127.0.0.1:22")
 	}); err != nil {
@@ -187,8 +190,36 @@ func TestSessionPeerRestartDiscardsStreams(t *testing.T) {
 
 	// 同一会话 ID 再次握手不应丢弃流
 	s.OpenStream(2)
-	s.adoptPeer(42)
+	s.adoptPeer(Hello{SessionID: 42})
 	if _, ok := s.Stream(2); !ok {
 		t.Fatalf("streams must survive a reconnect of the same peer session")
+	}
+}
+
+// TestSessionKeepsStreamsOpenedBeforeFirstHandshake 验证隧道首次建立之前打开的流不会被丢弃。
+// 此时还没有任何数据发给过对端，没有需要作废的状态；
+// 丢弃的话，proxy 刚启动时进来的本地连接会被直接重置。
+func TestSessionKeepsStreamsOpenedBeforeFirstHandshake(t *testing.T) {
+	s := NewSession(WithIsDialer(true))
+	defer s.Close()
+
+	st := s.OpenStream(1)
+	if _, err := st.Write([]byte("early")); err != nil {
+		t.Fatalf("write before handshake: %v", err)
+	}
+
+	s.adoptPeer(Hello{SessionID: 42})
+
+	if _, ok := s.Stream(1); !ok {
+		t.Fatalf("stream opened before the first handshake was discarded")
+	}
+	tr, conn := newTestTransport()
+	s.attach(tr)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(sendFrameStreams(t, conn.written())) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sendFrameStreams(t, conn.written()); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("frames written = %v, want the early data of stream 1", got)
 	}
 }

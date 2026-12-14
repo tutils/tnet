@@ -18,7 +18,7 @@ func TestTunnelSurvivesRapidCuts(t *testing.T) {
 	for _, mode := range []tunnelMode{modeNormal, modeReverse} {
 		t.Run(mode.String(), func(t *testing.T) {
 			// 只给 6 次重连预算：一旦抖动被误计成失败就会耗尽
-			env := startEnv(t, mode, common.NewRetryPolicy(6, 50*time.Millisecond))
+			env := startEnv(t, mode, common.NewRetryPolicy(6, 50*time.Millisecond, 0))
 			waitForEcho(t, env.proxyAddr, 15*time.Second)
 
 			conn, err := net.Dial("tcp", env.proxyAddr)
