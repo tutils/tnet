@@ -196,6 +196,37 @@ func TestSessionPeerRestartDiscardsStreams(t *testing.T) {
 	}
 }
 
+// TestStreamWriteFailsAfterRemoteClose 验证对端关闭流后，阻塞在发送窗口上的写入会返回。
+// 对端已删除该流、不会再回报窗口，否则写入方永远等下去，本地连接随之泄漏。
+func TestStreamWriteFailsAfterRemoteClose(t *testing.T) {
+	s := NewSession(WithIsDialer(true), WithBufferSize(64<<10))
+	defer s.Close()
+
+	st := s.OpenStream(1)
+	errCh := make(chan error, 1)
+	go func() {
+		// 远超窗口的数据，没有窗口回报时必然阻塞
+		_, err := st.Write(make([]byte, 1<<20))
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("write returned before remote close: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	st.MarkRemoteDone()
+	select {
+	case err := <-errCh:
+		if err != ErrStreamClosed {
+			t.Fatalf("write err = %v, want %v", err, ErrStreamClosed)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("write still blocked after the remote closed the stream")
+	}
+}
+
 // TestSessionKeepsStreamsOpenedBeforeFirstHandshake 验证隧道首次建立之前打开的流不会被丢弃。
 // 此时还没有任何数据发给过对端，没有需要作废的状态；
 // 丢弃的话，proxy 刚启动时进来的本地连接会被直接重置。

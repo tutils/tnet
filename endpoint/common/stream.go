@@ -214,11 +214,21 @@ func (st *Stream) ID() int64 { return st.id }
 // Done 返回一个在流关闭时关闭的通道
 func (st *Stream) Done() <-chan struct{} { return st.done }
 
+// isDead 判断还能否往该流发送数据。
+// 对端关闭后它已删除该流、不再回报窗口，继续发送只会永久阻塞在发送窗口上。
 func (st *Stream) isDead() bool {
 	st.mu.Lock()
-	dead := st.abandoned
+	dead := st.abandoned || st.remoteDone
 	st.mu.Unlock()
 	return dead || st.sess.isClosed()
+}
+
+// wakeSenders 唤醒阻塞在发送窗口上的写入方。
+// 持有 sendMu 广播，避免写入方检查完状态、尚未进入 Wait 时错过唤醒。
+func (st *Stream) wakeSenders() {
+	st.sendMu.Lock()
+	st.sendCond.Broadcast()
+	st.sendMu.Unlock()
 }
 
 // Write 把本地连接的数据写入隧道。
@@ -366,6 +376,7 @@ func (st *Stream) MarkRemoteDone() {
 	st.remoteDone = true
 	st.mu.Unlock()
 	st.in.Finish()
+	st.wakeSenders()
 }
 
 // Close 关闭流并通知对端
@@ -388,7 +399,7 @@ func (st *Stream) close() {
 	st.mu.Unlock()
 
 	st.in.Kill(ErrStreamClosed)
-	st.sendCond.Broadcast()
+	st.wakeSenders()
 	if !silent {
 		// 通知对端关闭。必须排在本流的队列里：控制帧会插队，
 		// 走控制队列的话 CmdClose 可能赶在本流尚未发出的数据前面，对端会截断数据。
