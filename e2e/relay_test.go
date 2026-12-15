@@ -17,6 +17,8 @@ type relay struct {
 
 	// rate 是每个方向的限速（字节/秒），0 表示不限速
 	rate int
+	// delay 是每个方向的单程时延，0 表示不加时延
+	delay time.Duration
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -41,6 +43,60 @@ func newThrottledRelay(target string, rate int) (*relay, error) {
 	}
 	go r.serve()
 	return r, nil
+}
+
+// newLinkRelay 创建一个限速且带单程时延的中继，模拟高带宽时延积的跨网链路
+func newLinkRelay(target string, rate int, delay time.Duration) (*relay, error) {
+	r, err := newThrottledRelay(target, rate)
+	if err != nil {
+		return nil, err
+	}
+	r.delay = delay
+	return r, nil
+}
+
+// delayedCopy 按 rate 字节/秒读入数据，经过 delay 后再写出，相当于一条有固定传播时延的链路。
+// 在路上的数据最多约为 rate×delay，与真实链路一样。
+func delayedCopy(dst io.Writer, src io.Reader, rate int, delay time.Duration) {
+	type chunk struct {
+		data []byte
+		due  time.Time
+	}
+	line := make(chan chunk, 4096)
+	go func() {
+		defer close(line)
+		start, total := time.Now(), 0
+		for {
+			buf := make([]byte, 16<<10)
+			n, err := src.Read(buf)
+			if n > 0 {
+				line <- chunk{data: buf[:n], due: time.Now().Add(delay)}
+				total += n
+				due := start.Add(time.Duration(float64(total) / float64(rate) * float64(time.Second)))
+				if d := time.Until(due); d > 0 {
+					time.Sleep(d)
+				} else if d < -100*time.Millisecond {
+					start, total = time.Now(), 0
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for c := range line {
+		if d := time.Until(c.due); d > 0 {
+			time.Sleep(d)
+		}
+		if _, err := dst.Write(c.data); err != nil {
+			// 让读协程能退出
+			go func() {
+				for range line {
+				}
+			}()
+			return
+		}
+	}
 }
 
 // throttledCopy 按 rate 字节/秒搬运数据
@@ -125,6 +181,9 @@ func (r *relay) handle(c net.Conn) {
 			}
 		}
 		cp = func(dst, src net.Conn) { throttledCopy(dst, src, r.rate) }
+		if r.delay > 0 {
+			cp = func(dst, src net.Conn) { delayedCopy(dst, src, r.rate, r.delay) }
+		}
 	}
 
 	go func() {

@@ -41,9 +41,13 @@ func TestBufferSizeMismatchKeepsData(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		// 小接收缓冲 + 暂停读取，让数据堆在 agent 侧
-		_ = c.(*net.TCPConn).SetReadBuffer(4096)
+		// 小接收缓冲 + 暂停读取，让数据堆在 agent 侧（内核缓冲大了会把数据吸收掉，复现不出问题）
+		tc := c.(*net.TCPConn)
+		_ = tc.SetReadBuffer(4096)
 		time.Sleep(12 * time.Second)
+		// 恢复读取前调回正常缓冲。Linux 上手动设置 SO_RCVBUF 会关闭自动调节，
+		// 4KB 的窗口小于回环网卡的 MSS，24MB 要传很久，CI 上在时限内跑不完。
+		_ = tc.SetReadBuffer(4 << 20)
 
 		buf := make([]byte, 64<<10)
 		off, mismatch := 0, -1
