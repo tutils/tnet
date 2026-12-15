@@ -49,6 +49,12 @@ var (
 	}
 )
 
+// 隧道监听端口的 HTTP 超时，测试中可调小
+var (
+	wsReadHeaderTimeout = 10 * time.Second
+	wsIdleTimeout       = 60 * time.Second
+)
+
 var _ Server = &wsServer{}
 
 type wsServer struct {
@@ -78,6 +84,10 @@ func (s *wsServer) ListenAndServe(ctx context.Context, h Handler) error {
 	var connID int64
 	srv := &http.Server{
 		Handler: mux,
+		// 不发请求头或空闲不走的连接不能一直占着 fd 与协程。
+		// 升级成功后连接被接管，这两个超时不再生效，由 wsConn 自己的读写超时负责。
+		ReadHeaderTimeout: wsReadHeaderTimeout,
+		IdleTimeout:       wsIdleTimeout,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			connID++
 			return context.WithValue(ctx, ConnIDContextKey{}, connID)

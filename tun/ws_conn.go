@@ -28,6 +28,7 @@ var eofReader = bytes.NewReader(nil)
 type wsConn struct {
 	conn *websocket.Conn
 	r    io.Reader
+	rerr error // 第一次读取失败的错误，之后的读取都返回它
 	done chan struct{}
 	once sync.Once
 }
@@ -50,23 +51,49 @@ func (c *wsConn) Read(p []byte) (n int, err error) {
 			c.updateReadDeadline()
 		}
 	}()
-	n, err = c.r.Read(p)
-	if err == io.EOF {
-		for {
-			var typ int
-			typ, c.r, err = c.conn.NextReader()
-			if err != nil {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if c.rerr != nil {
+		return 0, c.rerr
+	}
+	for {
+		n, err = c.r.Read(p)
+		if err == io.EOF {
+			// 当前消息读完，和 EOF 一起返回的数据照常交给调用方
+			if n > 0 {
+				return n, nil
+			}
+			if err = c.nextMessage(); err != nil {
+				// 记住错误：NextReader 失败后不能再调用，c.r 也已不可用
+				c.rerr = err
 				return 0, err
 			}
-			if typ == websocket.BinaryMessage {
-				return c.r.Read(p)
-			}
-			if _, err := io.Copy(io.Discard, c.r); err != nil {
-				return 0, err
-			}
+			continue
+		}
+		if n == 0 && err == nil {
+			// 空读不代表连接结束，继续读
+			continue
+		}
+		return n, err
+	}
+}
+
+// nextMessage 切换到下一条二进制消息，跳过其他类型的消息
+func (c *wsConn) nextMessage() error {
+	for {
+		typ, r, err := c.conn.NextReader()
+		if err != nil {
+			return err
+		}
+		if typ == websocket.BinaryMessage {
+			c.r = r
+			return nil
+		}
+		if _, err := io.Copy(io.Discard, r); err != nil {
+			return err
 		}
 	}
-	return n, err
 }
 
 func (c *wsConn) Write(p []byte) (n int, err error) {
