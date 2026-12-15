@@ -83,7 +83,8 @@ func (h *agentHandler) ServeTCP(ctx context.Context, conn tcp.Conn) {
 	log.Printf("new agent connection, connID %d:%d", tunID, st.ID())
 	defer log.Printf("agent connection closed, connID %d:%d", tunID, st.ID())
 
-	if err := h.sess.Send(common.CmdConnectResult, nil, func(w io.Writer) error {
+	// 挂到所属流上：与该流的数据一起排队，流关闭后不再发送
+	if err := h.sess.Send(common.CmdConnectResult, st, func(w io.Writer) error {
 		return common.PackBodyConnectResult(w, st.ID(), nil)
 	}); err != nil {
 		log.Printf("send CmdConnectResult err: %v, connID %d:%d", err, tunID, st.ID())

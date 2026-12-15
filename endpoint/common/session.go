@@ -488,6 +488,10 @@ func (s *Session) enqueue(frame []byte, owner *Stream) error {
 			// 流属于已经重启的对端，新对端不认识它
 			return ErrStreamClosed
 		}
+		if owner.dropped {
+			// 对端已删除该流，发过去也只会被丢弃
+			return ErrStreamClosed
+		}
 		owner.pending = append(owner.pending, f)
 		if !owner.queued {
 			owner.queued = true
@@ -496,6 +500,29 @@ func (s *Session) enqueue(frame []byte, owner *Stream) error {
 	}
 	s.cond.Broadcast()
 	return nil
+}
+
+// dropPending 丢弃一条流尚未分配序号的帧，并拒绝它之后的入队，返回丢弃的帧数。
+// 对端关闭流时就已删除了它，这些帧发过去只会被逐帧丢弃，慢链路上白占几秒带宽。
+// 已分配序号的帧不能撤回，否则序号不连续，只能照常发出。
+func (s *Session) dropPending(st *Stream) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st.dropped = true
+	n := len(st.pending)
+	st.pending = nil
+	if st.queued {
+		st.queued = false
+		for i, r := range s.ready {
+			if r == st {
+				copy(s.ready[i:], s.ready[i+1:])
+				s.ready[len(s.ready)-1] = nil
+				s.ready = s.ready[:len(s.ready)-1]
+				break
+			}
+		}
+	}
+	return n
 }
 
 // schedule 取出下一帧并分配序号：控制帧优先，其余按流轮转。需持有 mu。

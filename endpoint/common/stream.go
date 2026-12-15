@@ -180,6 +180,7 @@ type Stream struct {
 	// 以下由 sess.mu 保护：本流待调度的帧，以及是否已排进会话的轮转队列
 	pending []*outFrame
 	queued  bool
+	dropped bool   // 对端已关闭该流，不再接受新帧
 	peerGen uint64 // 创建时的对端会话代次，对端重启后本流作废
 
 	// 接收方向：consumedAll 是本端已写入本地连接的累计字节，
@@ -378,6 +379,9 @@ func (st *Stream) MarkRemoteDone() {
 	st.remoteDone = true
 	st.mu.Unlock()
 	st.in.Finish()
+	if n := st.sess.dropPending(st); n > 0 {
+		st.sess.logf("connID %d:%d closed by peer, dropped %d queued frame(s)", st.sess.ID(), st.id, n)
+	}
 	st.wakeSenders()
 }
 
