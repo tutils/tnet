@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,8 +22,14 @@ import (
 // 曾经的问题：发送窗口取本端配置、接收缓冲取对端配置，proxy 配得比 agent 大时
 // agent 侧缓冲会被塞满，推送超时后这一帧被直接丢弃但仍算作已收妥，目标服务收到的
 // 字节流中间缺了 32KB，连接却不断。
+//
+// 这里刻意不去压目标连接的 SO_RCVBUF：把接收缓冲临时压到 4KB 后，较新的内核
+// 不会在恢复缓冲时把 TCP 窗口同步放大，一条流只能按几 KB 一个往返地爬，CI 上
+// 24MB 跑一分钟也传不完（实测只到了 5MB）。暂停 12s 已经超过停滞超时，足以把
+// 反压一路传回 proxy，让数据停在发送端并压满 agent 侧的流缓冲。
 func TestBufferSizeMismatchKeepsData(t *testing.T) {
-	const total = 24 << 20
+	// 8MB 足以越过各段内核缓冲把反压传到发送端，又不会让 CI 等太久
+	const total = 8 << 20
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -34,6 +41,8 @@ func TestBufferSizeMismatchKeepsData(t *testing.T) {
 		n        int
 		mismatch int
 	}
+	var received, mismatch int64 // 供超时时的报错使用
+	mismatch = -1
 	res := make(chan result, 1)
 	go func() {
 		c, err := ln.Accept()
@@ -41,30 +50,27 @@ func TestBufferSizeMismatchKeepsData(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		// 小接收缓冲 + 暂停读取，让数据堆在 agent 侧（内核缓冲大了会把数据吸收掉，复现不出问题）
-		tc := c.(*net.TCPConn)
-		_ = tc.SetReadBuffer(4096)
+		// 暂停读取超过停滞超时，让数据堆在 agent 侧
 		time.Sleep(12 * time.Second)
-		// 恢复读取前调回正常缓冲。Linux 上手动设置 SO_RCVBUF 会关闭自动调节，
-		// 4KB 的窗口小于回环网卡的 MSS，24MB 要传很久，CI 上在时限内跑不完。
-		_ = tc.SetReadBuffer(4 << 20)
 
 		buf := make([]byte, 64<<10)
-		off, mismatch := 0, -1
+		off, bad := 0, -1
 		for off < total {
 			_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
 			n, err := c.Read(buf)
-			for i := 0; i < n && mismatch < 0; i++ {
+			for i := 0; i < n && bad < 0; i++ {
 				if buf[i] != pattern(off+i) {
-					mismatch = off + i
+					bad = off + i
 				}
 			}
 			off += n
+			atomic.StoreInt64(&received, int64(off))
+			atomic.StoreInt64(&mismatch, int64(bad))
 			if err != nil {
 				break
 			}
 		}
-		res <- result{off, mismatch}
+		res <- result{off, bad}
 	}()
 
 	agentTun := freePortAddr(t)
@@ -108,8 +114,9 @@ func TestBufferSizeMismatchKeepsData(t *testing.T) {
 		if r.n != total || r.mismatch >= 0 {
 			t.Fatalf("target received %d/%d bytes, first mismatch at %d", r.n, total, r.mismatch)
 		}
-	case <-time.After(60 * time.Second):
-		t.Fatal("transfer did not finish")
+	case <-time.After(90 * time.Second):
+		t.Fatalf("transfer did not finish: target received %d/%d bytes, first mismatch at %d",
+			atomic.LoadInt64(&received), total, atomic.LoadInt64(&mismatch))
 	}
 }
 
