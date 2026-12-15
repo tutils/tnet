@@ -66,9 +66,10 @@ type xorDecoder struct {
 
 func (d *xorDecoder) Read(p []byte) (n int, err error) {
 	n, err = d.r.Read(p)
-	if err != nil {
+	if n <= 0 {
 		return n, err
 	}
+	// 与错误一起读到的数据也要解密，否则密钥流会错位
 	if cap(d.buf) < n {
 		d.buf = make([]byte, n)
 	} else {
@@ -80,5 +81,5 @@ func (d *xorDecoder) Read(p []byte) (n int, err error) {
 		p[i] ^= b
 	}
 
-	return n, nil
+	return n, err
 }
