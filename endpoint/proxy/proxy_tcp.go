@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -32,29 +33,46 @@ func newProxyHandler(p *Proxy, front *frontend, sess *common.Session) *proxyHand
 	return &proxyHandler{p: p, front: front, sess: sess}
 }
 
-// listenLocal 创建本地监听，隧道断线重连不会影响它
-func (f *frontend) listenLocal() *tcp.Server {
+// listenLocal 创建本地监听，隧道断线重连不会影响它。
+// 监听失败直接返回错误；运行中 accept 出错时，错误从返回的通道送出，
+// 由调用方结束本轮 Serve，交给外层重新建立监听。
+func (f *frontend) listenLocal() (*tcp.Server, <-chan error, error) {
 	opts := &f.p.opts
+	ln, err := net.Listen("tcp", opts.listenAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen on %s: %w", opts.listenAddr, err)
+	}
 	srv := tcp.NewServer(
 		tcp.WithListenAddress(opts.listenAddr),
 		tcp.WithServerHandler(tcp.NewRawTCPConnHandler(f)),
 		tcp.WithServerKeepAlivePeriod(time.Second*15),
 		tcp.WithServerKeepAliveCount(3),
 	)
+	failed := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != tcp.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != tcp.ErrServerClosed {
 			log.Printf("tcp server exit: %v", err)
-			f.closeSession()
+			failed <- err
 		}
 	}()
 	log.Printf("tcp server listen on %s", opts.listenAddr)
-	return srv
+	return srv, failed, nil
 }
 
-// closeSession 关闭当前对端会话
-func (f *frontend) closeSession() {
-	if h := f.current(); h != nil {
-		_ = h.sess.Close()
+// serveWithListener 运行 serve；本地监听意外退出时取消 serve 并返回监听错误。
+// 以前监听退出后隧道照常运行，本地端口却再也无法连接，且不会自行恢复。
+func serveWithListener(ctx context.Context, lnErr <-chan error, serve func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case err := <-lnErr:
+		cancel()
+		<-done
+		return fmt.Errorf("local listener failed: %w", err)
 	}
 }
 
@@ -91,7 +109,7 @@ func (h *proxyHandler) onPeerFresh() {
 }
 
 // listenLocal 在正向模式下由 handler 创建本地监听（此时 frontend 不存在）
-func (h *proxyHandler) listenLocal() *tcp.Server {
+func (h *proxyHandler) listenLocal() (*tcp.Server, <-chan error, error) {
 	f := &frontend{p: h.p}
 	f.h = h
 	return f.listenLocal()

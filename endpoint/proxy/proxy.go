@@ -59,25 +59,16 @@ func (p *Proxy) Serve(ctx context.Context) error {
 		// 反向模式：本地监听只创建一次，隧道断线重连期间本地连接保持存活。
 		// 同一时刻只服务一个 agent，陌生的对端会被拒绝，避免互相顶掉。
 		front := &frontend{p: p, ctx: ctx}
-		srv := front.listenLocal()
+		srv, lnErr, err := front.listenLocal()
+		if err != nil {
+			return err
+		}
 		defer srv.Close()
 
 		log.Println("start tun server (reverse mode)")
 		defer log.Println("tun server exit")
-		return common.ServeSessions(ctx, opts.tunServer, common.ServeOptions{
-			Retry:          opts.retry,
-			BufferSize:     opts.bufferSize,
-			AcceptNewPeers: false,
-			WrapConn:       p.wrapTun,
-			PeerOptions: func() []common.SessionOption {
-				return []common.SessionOption{
-					common.WithHandlerNewer(func(sess *common.Session) (common.FrameHandler, func()) {
-						h := newProxyHandler(p, front, sess)
-						front.use(h)
-						return h, h.onPeerFresh
-					}),
-				}
-			},
+		return serveWithListener(ctx, lnErr, func(ctx context.Context) error {
+			return p.serveSessions(ctx, front)
 		})
 	}
 
@@ -95,14 +86,41 @@ func (p *Proxy) Serve(ctx context.Context) error {
 	)
 	defer sess.Close()
 
+	var lnErr <-chan error // 不监听本地端口时为 nil，永不就绪
 	if len(opts.listenAddr) > 0 {
-		srv := handler.listenLocal()
+		srv, failed, err := handler.listenLocal()
+		if err != nil {
+			return err
+		}
 		defer srv.Close()
+		lnErr = failed
 	}
 
 	log.Println("start tun client")
 	defer log.Println("tun client exit")
-	return sess.ServeDial(ctx, opts.tunClient.Dial)
+	return serveWithListener(ctx, lnErr, func(ctx context.Context) error {
+		return sess.ServeDial(ctx, opts.tunClient.Dial)
+	})
+}
+
+// serveSessions 在反向模式下服务 agent 的隧道连接
+func (p *Proxy) serveSessions(ctx context.Context, front *frontend) error {
+	opts := &p.opts
+	return common.ServeSessions(ctx, opts.tunServer, common.ServeOptions{
+		Retry:          opts.retry,
+		BufferSize:     opts.bufferSize,
+		AcceptNewPeers: false,
+		WrapConn:       p.wrapTun,
+		PeerOptions: func() []common.SessionOption {
+			return []common.SessionOption{
+				common.WithHandlerNewer(func(sess *common.Session) (common.FrameHandler, func()) {
+					h := newProxyHandler(p, front, sess)
+					front.use(h)
+					return h, h.onPeerFresh
+				}),
+			}
+		},
+	})
 }
 
 // frontend 把本地监听与「当前对端会话的处理器」解耦。

@@ -73,6 +73,16 @@ func (srv *Server) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
+	return srv.Serve(l)
+}
+
+// Serve accepts connections on l until it fails or the server is closed.
+// l is closed when Serve returns.
+func (srv *Server) Serve(l net.Listener) error {
+	if srv.shuttingDown() {
+		_ = l.Close()
+		return ErrServerClosed
+	}
 	srv.opts.errorLogFunc("tnet/tcp: serve on %s\n", l.Addr().String())
 
 	origListener := l
