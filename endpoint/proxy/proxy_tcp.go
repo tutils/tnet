@@ -25,6 +25,9 @@ type proxyHandler struct {
 	// 正向模式下一条本地连接编号；反向模式由 frontend 统一分配
 	connID atomic.Int64
 
+	// 已关闭流的迟到帧日志，只在隧道读协程中使用
+	stray common.StrayLog
+
 	ptyOnce sync.Once
 }
 
@@ -177,9 +180,10 @@ func (h *proxyHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		}
 		st, ok := h.sess.Stream(connID)
 		if !ok {
-			log.Printf("connID %d:%d not found", tunID, connID)
+			h.stray.Add(tunID, connID, len(data), log.Printf)
 			return nil
 		}
+		h.stray.Sweep(tunID, log.Printf)
 		if err := st.Push(data); err != nil {
 			log.Printf("push data err: %v, connID %d:%d", err, tunID, connID)
 			if common.PushRetryable(err) {

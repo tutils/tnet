@@ -344,6 +344,61 @@ func (st *Stream) Push(data []byte) error {
 	return st.in.Push(data, stallTimeout, st.sess.pushAbort())
 }
 
+// strayQuiet 是一条流多久没有迟到帧就输出汇总
+const strayQuiet = 2 * time.Second
+
+// StrayLog 合并「已关闭流的迟到帧」日志。
+// 本端关闭流后，对端在收到 CmdClose 前已发出的数据还会陆续到达，最多约一个窗口，
+// 逐帧打印会刷出上百行 not found；多条流轮流发送，迟到帧与正常帧交错，不能只看相邻帧。
+// 每条流只在第一帧打一行，安静 strayQuiet 后再打一行汇总。
+// 只在隧道读协程中使用，不需要加锁。
+type StrayLog struct {
+	entries map[int64]*strayEntry
+}
+
+type strayEntry struct {
+	frames int
+	bytes  int
+	last   time.Time
+}
+
+// Add 记录一帧找不到所属流的数据
+func (l *StrayLog) Add(tunID, connID int64, n int, logf func(format string, args ...interface{})) {
+	now := time.Now()
+	l.sweep(tunID, now, logf)
+	if e, ok := l.entries[connID]; ok {
+		e.frames++
+		e.bytes += n
+		e.last = now
+		return
+	}
+	if l.entries == nil {
+		l.entries = make(map[int64]*strayEntry)
+	}
+	l.entries[connID] = &strayEntry{frames: 1, bytes: n, last: now}
+	logf("connID %d:%d not found, discarding late frames", tunID, connID)
+}
+
+// Sweep 输出已经安静下来的流的汇总，每处理一帧调用一次
+func (l *StrayLog) Sweep(tunID int64, logf func(format string, args ...interface{})) {
+	if len(l.entries) == 0 {
+		return
+	}
+	l.sweep(tunID, time.Now(), logf)
+}
+
+func (l *StrayLog) sweep(tunID int64, now time.Time, logf func(format string, args ...interface{})) {
+	for id, e := range l.entries {
+		if now.Sub(e.last) < strayQuiet {
+			continue
+		}
+		if e.frames > 1 {
+			logf("connID %d:%d not found, discarded %d late frame(s), %d bytes", tunID, id, e.frames, e.bytes)
+		}
+		delete(l.entries, id)
+	}
+}
+
 // PushRetryable 判断 Push 的错误是否值得让对端重传
 func PushRetryable(err error) bool {
 	return err != nil && !errors.Is(err, ErrStreamClosed)

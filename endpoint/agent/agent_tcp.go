@@ -27,6 +27,9 @@ type agentHandler struct {
 
 	ptyMu sync.Mutex
 	pty   *ptySession
+
+	// 已关闭流的迟到帧日志，只在隧道读协程中使用
+	stray common.StrayLog
 }
 
 // newAgentHandler 为一个对端会话创建处理器
@@ -156,9 +159,10 @@ func (h *agentHandler) HandleFrame(ctx context.Context, cmd common.Cmd, body []b
 		log.Printf("Read CmdSend, connID %d:%d, %d bytes", tunID, connID, len(data))
 		st, ok := h.sess.Stream(connID)
 		if !ok {
-			log.Printf("connID %d:%d not found", tunID, connID)
+			h.stray.Add(tunID, connID, len(data), log.Printf)
 			return nil
 		}
+		h.stray.Sweep(tunID, log.Printf)
 		if err := st.Push(data); err != nil {
 			log.Printf("push data err: %v, connID %d:%d", err, tunID, connID)
 			if common.PushRetryable(err) {
