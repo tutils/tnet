@@ -52,8 +52,13 @@ func (h *agentHandler) setConnectAddr(addr string) {
 		tcp.WithClientHandler(tcp.NewRawTCPConnHandler(h)),
 		tcp.WithClientKeepAlivePeriod(time.Second*15),
 		tcp.WithClientKeepAliveCount(3),
+		// 目标不可达时尽快回报失败，否则 proxy 侧的本地连接要挂到系统建连超时（一两分钟）
+		tcp.WithClientDialTimeout(dialTimeout),
 	)
 }
+
+// dialTimeout 是连接远端服务的超时
+const dialTimeout = 10 * time.Second
 
 func (h *agentHandler) getClient() *tcp.Client {
 	h.mu.Lock()

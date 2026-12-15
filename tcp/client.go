@@ -80,7 +80,7 @@ func (cli *Client) DialAndServe(ctx context.Context) error {
 
 	ctx = context.WithValue(ctx, ClientContextKey, cli)
 
-	var dialer net.Dialer
+	dialer := net.Dialer{Timeout: cli.opts.dialTimeout}
 	ctx, cancel := context.WithCancel(ctx)
 	d := &onceCancelDialer{Dialer: dialer, cancel: cancel}
 	defer d.Cancel()

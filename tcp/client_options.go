@@ -15,6 +15,7 @@ type ClientOptions struct {
 	errorLogFunc    func(fmt string, args ...interface{})
 	keepAlivePeriod time.Duration
 	keepAliveCount  int
+	dialTimeout     time.Duration
 }
 
 // ClientOption is option setter for tcp client
@@ -68,6 +69,13 @@ func WithClientErrorLogFunc(errorLogFunc func(fmt string, args ...interface{})) 
 func WithClientKeepAlivePeriod(period time.Duration) ClientOption {
 	return func(opts *ClientOptions) {
 		opts.keepAlivePeriod = period
+	}
+}
+
+// WithClientDialTimeout sets the connect timeout opt, 0 means no timeout
+func WithClientDialTimeout(timeout time.Duration) ClientOption {
+	return func(opts *ClientOptions) {
+		opts.dialTimeout = timeout
 	}
 }
 
