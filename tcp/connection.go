@@ -186,6 +186,8 @@ type connReader struct {
 	inRead  bool
 	aborted bool  // set true before conn.rwc deadline is set to past
 	remain  int64 // bytes remaining
+
+	readAborted bool // set by abortPendingRead; all later reads fail
 }
 
 func (cr *connReader) lock() {
@@ -251,9 +253,15 @@ func (cr *connReader) backgroundRead() {
 	cr.cond.Broadcast()
 }
 
+// ErrReadAborted is returned by reads after AbortPendingRead
+var ErrReadAborted = errors.New("tnet/tcp: read aborted")
+
+// abortPendingRead 打断正在进行的读取，并让之后的读取都立即返回 ErrReadAborted。
+// 只打断当前读取不够：调用时若正处在两次读取之间，下一次读取会一直阻塞到对端发数据或断开。
 func (cr *connReader) abortPendingRead() {
 	cr.lock()
 	defer cr.unlock()
+	cr.readAborted = true
 	if !cr.inRead {
 		return
 	}
@@ -262,7 +270,7 @@ func (cr *connReader) abortPendingRead() {
 	for cr.inRead {
 		cr.cond.Wait()
 	}
-	cr.conn.rwc.SetReadDeadline(time.Time{})
+	// 不恢复读超时：之后不会再从这条连接读取
 }
 
 func (cr *connReader) setReadLimit(remain int64) { cr.remain = remain }
@@ -288,6 +296,10 @@ func (cr *connReader) Read(p []byte) (n int, err error) {
 	if cr.inRead {
 		cr.unlock()
 		panic("invalid concurrent Body.Read call")
+	}
+	if cr.readAborted {
+		cr.unlock()
+		return 0, ErrReadAborted
 	}
 	if cr.hitReadLimit() {
 		cr.unlock()
