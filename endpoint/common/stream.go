@@ -111,6 +111,8 @@ func (b *chunkBuf) Read(p []byte) (int, error) {
 			if n < len(chunk) {
 				b.chunks[0] = chunk[n:]
 			} else {
+				// 先清掉引用再移走，否则底层数组扩容前读完的块都释放不了
+				b.chunks[0] = nil
 				b.chunks = b.chunks[1:]
 			}
 			b.n -= n
